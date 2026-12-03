@@ -1,7 +1,7 @@
 """VariationalQuadratic (VQ) MACE parameters and splines (mace-tools ``VariationalQuadraticCore``).
 
 The backbone, radial splines, energy readouts and electrostatics are exported exactly as for the LSC models
-(shared helpers in ``extract_mace_lsc``). The VQ model adds per-atom hardness blocks F_i and a linear drive chi_i
+(shared helpers in ``extract_mace_common``). The VQ model adds per-atom hardness blocks F_i and a linear drive chi_i
 read out from the last-layer features; the charge/dipole response is then a constrained linear solve done by the
 evaluator. Supported: the formal charge baseline only (p0 = formal monopoles, no dipoles, no charge-source stage,
 no oxidation-state mixer), hardness order 0 or 1, constant total charge.
@@ -9,7 +9,7 @@ no oxidation-state mixer), hardness order 0 or 1, constant total charge.
 
 import torch
 
-from .extract_mace_lsc import (
+from .extract_mace_common import (
     _backbone_parameters_and_splines,
     _export_header,
     _require,

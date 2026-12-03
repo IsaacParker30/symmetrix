@@ -167,6 +167,9 @@ struct MACEVQ::Parameters {
     std::unique_ptr<Electrostatics> electrostatics;
     VQHeads heads;
     LSCElectrostaticsHook electrostatics_hook;
+    // Set by set_mesh_electrostatics: the solver's operator uses the mesh's energy-only path (density gradient
+    // without position gradients or strain); the final density still goes through the full hook.
+    std::shared_ptr<LSCCPUMesh> mesh;
     BackboneGraph graph;
     std::vector<double> positions;
     // Per-atom head outputs of the last charge stage (kept for the reverse pass).
@@ -330,6 +333,7 @@ void MACEVQ::compute_charges(std::span<const int> node_types, std::span<const in
 void MACEVQ::set_electrostatics_hook(LSCElectrostaticsHook hook)
 {
     parameters->electrostatics_hook = std::move(hook);
+    parameters->mesh.reset();
 }
 
 bool MACEVQ::has_electrostatics_hook() const
@@ -342,6 +346,7 @@ void MACEVQ::set_mesh_electrostatics(double spacing, int order)
     // In builds without the CPU mesh, the LSCCPUMesh constructor throws.
     auto mesh = std::make_shared<LSCCPUMesh>(spacing, order);
     set_electrostatics_hook([mesh](const LSCElectrostaticsInput& input) { return mesh->evaluate(input); });
+    parameters->mesh = mesh;
 }
 
 LSCElectrostaticsContext MACEVQ::electrostatics_context(const std::array<double, 9>& cell,
@@ -366,7 +371,11 @@ void MACEVQ::coulomb_operator(std::span<const double> v, const std::array<double
 {
     const auto& positions = parameters->positions;
     const size_t n = positions.size() / 3;
-    if (parameters->electrostatics_hook) {
+    if (parameters->mesh) {
+        auto result = parameters->mesh->evaluate_energy({positions, v, context});
+        require(result.density_gradient.size() == 4 * n, "electrostatics", "mesh density gradient has the wrong size");
+        out = std::move(result.density_gradient);
+    } else if (parameters->electrostatics_hook) {
         // The hook returns full derivatives of E_Coul(p = v).
         auto result = parameters->electrostatics_hook({positions, v, context});
         validate_lsc_electrostatics_result(result, n);

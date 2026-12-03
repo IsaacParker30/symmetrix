@@ -3,9 +3,11 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 #include "mace_vq.hpp"
+#include "mace_vq_cuda.hpp"
 #include "mace_lsc_electrostatics_bindings.hpp"
 #include "mace_lsc_graph_input.hpp"
 
@@ -49,6 +51,13 @@ py::array_t<double> per_atom(const std::vector<double>& values, std::vector<py::
     shape.insert(shape.end(), trailing.begin(), trailing.end());
     py::array_t<double> out(shape);
     std::copy(values.begin(), values.end(), out.mutable_data());
+    return out;
+}
+py::array numpy_array(const LSCCudaArray& array)
+{
+    std::vector<py::ssize_t> shape(array.shape.begin(), array.shape.end());
+    py::array out(py::dtype(array.dtype), shape);
+    if (array.bytes() > 0) std::memcpy(out.mutable_data(), array.data(), array.bytes());
     return out;
 }
 } // namespace
@@ -248,4 +257,168 @@ void bind_mace_vq(py::module_& m)
         }, py::arg("positions"), py::arg("density_coefficients"), py::arg("cell"), py::arg("pbc"),
         py::arg("pbc_handling") = "",
         "Direct electrostatic energy and gradients at fixed density, without changing model state or using a hook.");
+
+    // GPU evaluator: same calls and outputs as MACEVQ (float32 or float32-mixed network, float64 solve).
+    auto gpu = py::class_<MACEVQCuda>(m, "MACEVQCuda",
+        "VariationalQuadratic (formal charge baseline) MACE evaluator on one GPU; outputs as MACEVQ.");
+    gpu.def(py::init<std::string, std::string>(), py::arg("filename"), py::arg("precision") = "float32")
+        .def_readonly("precision", &MACEVQCuda::precision)
+        .def_readonly("device_name", &MACEVQCuda::device_name)
+        .def_readonly("device_id", &MACEVQCuda::device_id)
+        .def_readonly("num_elements", &MACEVQCuda::num_elements)
+        .def_readonly("num_channels", &MACEVQCuda::num_channels)
+        .def_readonly("atomic_numbers", &MACEVQCuda::atomic_numbers)
+        .def_readonly("formal_charges", &MACEVQCuda::formal_charges)
+        .def_readonly("r_cut", &MACEVQCuda::r_cut)
+        .def_readonly("float32_mixed", &MACEVQCuda::float32_mixed)
+        .def_readonly("tensor_cores", &MACEVQCuda::tensor_cores)
+        .def_readonly("device_parameter_bytes", &MACEVQCuda::device_parameter_bytes)
+        .def_readwrite("use_batched_reverse", &MACEVQCuda::use_batched_reverse)
+        .def_readwrite("use_compact_first_layer", &MACEVQCuda::use_compact_first_layer)
+        .def_readonly("can_compact_first_layer", &MACEVQCuda::can_compact_first_layer)
+        .def_readonly("hardness_max_l", &MACEVQCuda::hardness_max_l)
+        .def_readonly("linear_drive", &MACEVQCuda::linear_drive)
+        .def_readonly("fix_monopoles", &MACEVQCuda::fix_monopoles)
+        .def_readonly("hardness_eps", &MACEVQCuda::hardness_eps)
+        .def_readonly("fermi_level_offset", &MACEVQCuda::fermi_level_offset)
+        .def_readonly("default_pbc_handling", &MACEVQCuda::default_pbc_handling)
+        .def_readonly("num_nodes", &MACEVQCuda::num_nodes)
+        .def_readonly("num_edges", &MACEVQCuda::num_edges)
+        .def_property_readonly("sgemm_calls", &MACEVQCuda::sgemm_calls)
+        .def_property_readonly("tensor_core_gemm_calls", &MACEVQCuda::tensor_core_gemm_calls)
+        .def_property_readonly("workspace_bytes", &MACEVQCuda::workspace_bytes)
+        .def("download_parameter", [](const MACEVQCuda& self, const std::string& name) {
+            LSCCudaArray out;
+            {
+                py::gil_scoped_release release;
+                out = self.download_parameter(name);
+            }
+            return numpy_array(out);
+        }, py::arg("name"))
+        .def_readonly("has_local_results", &MACEVQCuda::has_local_results)
+        .def_readonly("has_charge_results", &MACEVQCuda::has_charge_results)
+        .def_readonly("local_energy", &MACEVQCuda::local_energy)
+        .def("download_local", [](const MACEVQCuda& self, bool diagnostics) {
+            std::map<std::string, LSCCudaArray> arrays;
+            {
+                py::gil_scoped_release release;
+                arrays = self.download_local(diagnostics);
+            }
+            py::dict out;
+            for (const auto& [name, array] : arrays) out[py::str(name)] = numpy_array(array);
+            return out;
+        }, py::arg("diagnostics") = true, "Local features ([node][l][m][channel]) and node energies.")
+        .def_property_readonly("formal_density", [](const MACEVQCuda& self) { return per_atom(self.formal_density, {4}); })
+        .def_property_readonly("hardness", [](const MACEVQCuda& self) { return per_atom(self.hardness, {4, 4}); })
+        .def_property_readonly("drive", [](const MACEVQCuda& self) { return per_atom(self.drive, {4}); })
+        .def("compute_local", [](MACEVQCuda& self, py::array node_types, py::array edge_index, py::array edge_vectors) {
+            const auto graph = graph_input(node_types, edge_index, edge_vectors);
+            py::gil_scoped_release release;
+            return self.compute_local(graph.types, graph.senders(), graph.receivers(),
+                                      std::span<const double>(graph.vectors.data(), graph.vectors.size()));
+        }, py::arg("node_types"), py::arg("edge_index"), py::arg("edge_vectors"))
+        .def("compute_charges", [](MACEVQCuda& self, py::array node_types, py::array edge_index,
+                                   py::array edge_vectors, py::array positions) {
+            const auto graph = graph_input(node_types, edge_index, edge_vectors);
+            const auto xyz = positions_input(positions, node_types.size());
+            py::gil_scoped_release release;
+            self.compute_charges(graph.types, graph.senders(), graph.receivers(),
+                                 std::span<const double>(graph.vectors.data(), graph.vectors.size()),
+                                 std::span<const double>(xyz.data(), xyz.size()));
+        }, py::arg("node_types"), py::arg("edge_index"), py::arg("edge_vectors"), py::arg("positions"))
+        .def("coulomb_apply", [](MACEVQCuda& self, const py::array& v, const py::array& cell,
+                                 const py::array& pbc, const std::string& mode) {
+            if (v.ndim() != 2 or v.shape(1) != 4) throw py::value_error("MACEVQCuda: expected v[N,4]");
+            const auto values = real_array(v, "v");
+            const auto box = cell_input(cell);
+            const auto flags = pbc_input(pbc);
+            std::vector<double> result;
+            {
+                py::gil_scoped_release release;
+                result = self.coulomb_apply({values.data(), size_t(values.size())}, box, flags, mode);
+            }
+            return per_atom(result, {4});
+        }, py::arg("v"), py::arg("cell"), py::arg("pbc"), py::arg("pbc_handling") = "")
+        .def("set_vq_inputs", [](MACEVQCuda& self, const py::object& mask, double total_charge) {
+            std::vector<int> values;
+            if (not mask.is_none()) values = indices(py::array(mask), "fixed_charge_mask");
+            self.set_vq_inputs(values, total_charge);
+        }, py::arg("fixed_charge_mask"), py::arg("total_charge") = 0.0)
+        .def("reset_vq_warm_start", &MACEVQCuda::reset_vq_warm_start)
+        .def_readonly("total_charge", &MACEVQCuda::total_charge)
+        .def_readonly("fixed_charge_mask", &MACEVQCuda::fixed_charge_mask)
+        .def_readwrite("cg_tol", &MACEVQCuda::cg_tol)
+        .def_readwrite("cg_max_iter", &MACEVQCuda::cg_max_iter)
+        .def_readwrite("cg_warm_start", &MACEVQCuda::cg_warm_start)
+        .def("compute_energy", [](MACEVQCuda& self, py::array node_types, py::array edge_index, py::array edge_vectors,
+                                  py::array positions, py::array cell, py::array pbc, const std::string& pbc_handling,
+                                  const std::array<double, 3>& external_field) {
+            const auto graph = graph_input(node_types, edge_index, edge_vectors);
+            const auto xyz = positions_input(positions, node_types.size());
+            const auto box = cell_input(cell);
+            const auto flags = pbc_input(pbc);
+            py::gil_scoped_release release;
+            self.compute_energy(graph.types, graph.senders(), graph.receivers(),
+                                std::span<const double>(graph.vectors.data(), graph.vectors.size()),
+                                std::span<const double>(xyz.data(), xyz.size()), box, flags, pbc_handling, external_field);
+            return self.energy;
+        }, py::arg("node_types"), py::arg("edge_index"), py::arg("edge_vectors"), py::arg("positions"),
+        py::arg("cell"), py::arg("pbc"), py::arg("pbc_handling") = "",
+        py::arg("external_field") = std::array<double, 3>{0, 0, 0})
+        .def("compute_energy_forces", [](MACEVQCuda& self, py::array node_types, py::array edge_index,
+                                         py::array edge_vectors, py::array positions, py::array cell, py::array pbc,
+                                         const std::string& pbc_handling, const std::array<double, 3>& external_field,
+                                         bool compute_stress) {
+            const auto graph = graph_input(node_types, edge_index, edge_vectors);
+            const auto xyz = positions_input(positions, node_types.size());
+            const auto box = cell_input(cell);
+            const auto flags = pbc_input(pbc);
+            py::gil_scoped_release release;
+            self.compute_energy_forces(graph.types, graph.senders(), graph.receivers(),
+                                       std::span<const double>(graph.vectors.data(), graph.vectors.size()),
+                                       std::span<const double>(xyz.data(), xyz.size()), box, flags, pbc_handling,
+                                       external_field, compute_stress);
+            return self.energy;
+        }, py::arg("node_types"), py::arg("edge_index"), py::arg("edge_vectors"), py::arg("positions"),
+        py::arg("cell"), py::arg("pbc"), py::arg("pbc_handling") = "",
+        py::arg("external_field") = std::array<double, 3>{0, 0, 0}, py::arg("compute_stress") = false)
+        .def_property_readonly("forces", [](const MACEVQCuda& self) { return per_atom(self.forces, {3}); })
+        .def_readonly("strain_derivative", &MACEVQCuda::strain_derivative)
+        .def_readonly("virial", &MACEVQCuda::virial)
+        .def_readonly("stress", &MACEVQCuda::stress)
+        .def_readonly("has_force_results", &MACEVQCuda::has_force_results)
+        .def_readonly("has_stress_results", &MACEVQCuda::has_stress_results)
+        .def("download_node_energies", [](MACEVQCuda& self) {
+            std::vector<double> values;
+            {
+                py::gil_scoped_release release;
+                values = self.node_energies();
+            }
+            py::array_t<double> out(values.size());
+            std::copy(values.begin(), values.end(), out.mutable_data());
+            return out;
+        }, "Per-atom partition of the total energy (sums to energy).")
+        .def_readonly("energy", &MACEVQCuda::energy)
+        .def_readonly("electrostatic_energy", &MACEVQCuda::electrostatic_energy)
+        .def_readonly("slab_energy", &MACEVQCuda::slab_energy)
+        .def_readonly("field_energy", &MACEVQCuda::field_energy)
+        .def_readonly("hardness_energy", &MACEVQCuda::hardness_energy)
+        .def_readonly("has_energy_results", &MACEVQCuda::has_energy_results)
+        .def_property_readonly("density_coefficients",
+            [](const MACEVQCuda& self) { return per_atom(self.density_coefficients, {4}); })
+        .def_property_readonly("delta_density", [](const MACEVQCuda& self) { return per_atom(self.delta_density, {4}); })
+        .def_property_readonly("partial_charges", [](const MACEVQCuda& self) { return per_atom(self.partial_charges, {}); })
+        .def_property_readonly("partial_dipoles", [](const MACEVQCuda& self) { return per_atom(self.partial_dipoles, {3}); })
+        .def_readonly("dipole", &MACEVQCuda::dipole)
+        .def_readonly("vq_mu", &MACEVQCuda::vq_mu)
+        .def_readonly("fermi_level", &MACEVQCuda::fermi_level)
+        .def_readonly("cg_iterations", &MACEVQCuda::cg_iterations)
+        .def_readonly("cg_residual", &MACEVQCuda::cg_residual)
+        .def_property_readonly("has_electrostatics_hook", &MACEVQCuda::has_electrostatics_hook)
+        .def("set_mesh_electrostatics", &MACEVQCuda::set_mesh_electrostatics, py::arg("spacing") = .7,
+             py::arg("order") = 8, "Use the native CUDA mesh (periodic cells and slabs).")
+        .def("set_electrostatics_hook", [](MACEVQCuda& self, const py::object& callback) {
+            self.set_electrostatics_host_hook(electrostatics_python_hook(callback));
+        }, py::arg("callback"),
+        "Host callback(request)->result for electrostatics (copies device buffers); None restores direct sums.");
 }

@@ -84,6 +84,18 @@ def extract_mace_data(
             compression_margin=compression_margin,
         )
 
+    if type(model).__name__ == "VariationalQuadraticCore":
+        from .extract_mace_vq import extract_mace_data_vq
+
+        return extract_mace_data_vq(
+            model,
+            atomic_numbers,
+            num_spline_points,
+            r_min,
+            head=head,
+            compression_margin=compression_margin,
+        )
+
     ### ----- EXTRACT SINGLE HEAD -----
 
     if hasattr(model, "heads") and len(model.heads) != 1:

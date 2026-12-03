@@ -17,7 +17,7 @@ with torch.serialization.safe_globals([slice]):
 
 def _require(condition, message):
     if not condition:
-        raise NotImplementedError(f"Unsupported LocalSplitCharges export: {message}")
+        raise NotImplementedError(f"Unsupported LocalSplitCharges/VariationalQuadratic export: {message}")
 
 
 def _require_type(module, expected, label):
@@ -111,13 +111,12 @@ def _oxidation_embedding(block):
     }
 
 
-def validate_lsc_architecture(model):
-    """Validate the first supported LSC family and return descriptive sections.
-
-    Validation uses explicit exceptions, so Python's ``-O`` cannot disable it.
-    This is intentionally narrower than all architectures MACE-SCF can train.
+def _validate_backbone(model):
+    """Checks shared by the LSC and VariationalQuadratic exporters: the MACE
+    backbone (embeddings, two interaction layers, energy readouts) and the
+    Gaussian charge/dipole electrostatics. Returns the architecture and
+    electrostatics sections. The caller checks the model type first.
     """
-    _require_type(model, "LocalSplitCharges", "model")
     _require(len(model.heads) == 1, "only single-head models are supported")
     _require(
         all(
@@ -142,14 +141,11 @@ def validate_lsc_architecture(model):
         "component-normalized unit-vector harmonics are required",
     )
     _require(
-        Irreps(model.hidden_irreps) == hidden, "hidden irreps must be 128x0e+128x1o"
-    )
-    _require(
         model.spherical_harmonics._lmax == 3,
         "edge spherical harmonics must have l_max=3",
     )
     _require(
-        Irreps(model.sh_irreps) == angular,
+        Irreps(model.spherical_harmonics.irreps_out) == angular,
         "natural-parity spherical harmonics through l=3 are required",
     )
     _require(
@@ -214,13 +210,9 @@ def validate_lsc_architecture(model):
         )
     _positive(model.r_max, "cutoff")
 
-    _require_type(
-        model.oxidation_state_mixer, "SumOxidationStateMixer", "oxidation-state mixer"
-    )
-    initial_oxidation = _oxidation_embedding(model.oxidation_state_mixer.ox_embedding)
-    layers, sources = [], []
-    for index, (interaction, product, readout, source) in enumerate(
-        zip(model.interactions, model.products, model.readouts, model.lr_source_maps)
+    layers = []
+    for index, (interaction, product, readout) in enumerate(
+        zip(model.interactions, model.products, model.readouts)
     ):
         label = f"layer {index}"
         _require_type(
@@ -254,6 +246,76 @@ def validate_lsc_architecture(model):
             f"{label} product weights must match the species count",
         )
         _validate_energy_readout(readout, index, hidden, label)
+        layers.append(
+            {
+                "interaction": type(interaction).__name__,
+                "input_irreps": str(input_irreps),
+                "target_irreps": str(target),
+                "output_irreps": str(hidden),
+                "correlation": 3,
+                "avg_num_neighbors": _positive(
+                    interaction.avg_num_neighbors, "average neighbor count"
+                ),
+                "energy_readout": type(readout).__name__,
+            }
+        )
+
+    energy = model.coulomb_energy
+    _require_type(energy, "GTOElectrostaticEnergy", "electrostatics")
+    _require(energy.density_max_l == 1, "electrostatic density_max_l must be one")
+    _positive(model.kspace_cutoff, "reciprocal-space cutoff")
+    return {
+        "hidden": hidden,
+        "angular": angular,
+        "charges": charges,
+        "architecture": {
+            "num_interactions": 2,
+            "hidden_irreps": str(hidden),
+            "layers": layers,
+            "radial_embedding": {
+                "basis": "BesselBasis",
+                "num_basis": 8,
+                "cutoff": "PolynomialCutoff",
+                "p": 5,
+            },
+        },
+        "electrostatics": {
+            "density_max_l": 1,
+            "density_smearing_width": _positive(
+                energy.density_smearing_width, "density smearing width"
+            ),
+            "include_self_interaction": bool(energy.include_self_interaction),
+            "default_pbc_handling": energy.pbc_handling,
+            "density_coefficient_order": ["q", "dipole_y", "dipole_z", "dipole_x"],
+        },
+    }
+
+
+def validate_lsc_architecture(model):
+    """Validate the first supported LSC family and return descriptive sections.
+
+    Validation uses explicit exceptions, so Python's ``-O`` cannot disable it.
+    This is intentionally narrower than all architectures MACE-SCF can train.
+    """
+    _require_type(model, "LocalSplitCharges", "model")
+    backbone = _validate_backbone(model)
+    hidden = backbone["hidden"]
+    angular = backbone["angular"]
+    charges = backbone["charges"]
+    _require(
+        Irreps(model.hidden_irreps) == hidden, "hidden irreps must be 128x0e+128x1o"
+    )
+    _require(
+        Irreps(model.sh_irreps) == angular,
+        "natural-parity spherical harmonics through l=3 are required",
+    )
+    _require_type(
+        model.oxidation_state_mixer, "SumOxidationStateMixer", "oxidation-state mixer"
+    )
+    initial_oxidation = _oxidation_embedding(model.oxidation_state_mixer.ox_embedding)
+    sources = []
+    for index, source in enumerate(model.lr_source_maps):
+        label = f"layer {index}"
         _require_type(
             source,
             "OxidationDependentSymmetricPredictionSourceBlock",
@@ -298,19 +360,6 @@ def validate_lsc_architecture(model):
             and source.multipole_block.zero_charges,
             f"{label} requires a charge-free local dipole readout",
         )
-        layers.append(
-            {
-                "interaction": type(interaction).__name__,
-                "input_irreps": str(input_irreps),
-                "target_irreps": str(target),
-                "output_irreps": str(hidden),
-                "correlation": 3,
-                "avg_num_neighbors": _positive(
-                    interaction.avg_num_neighbors, "average neighbor count"
-                ),
-                "energy_readout": type(readout).__name__,
-            }
-        )
         sources.append(
             {
                 "type": type(source).__name__,
@@ -321,37 +370,14 @@ def validate_lsc_architecture(model):
                 "multipole_irreps": str(charges),
             }
         )
-
-    energy = model.coulomb_energy
-    _require_type(energy, "GTOElectrostaticEnergy", "electrostatics")
-    _require(energy.density_max_l == 1, "electrostatic density_max_l must be one")
-    _positive(model.kspace_cutoff, "reciprocal-space cutoff")
     return {
-        "architecture": {
-            "num_interactions": 2,
-            "hidden_irreps": str(hidden),
-            "layers": layers,
-            "radial_embedding": {
-                "basis": "BesselBasis",
-                "num_basis": 8,
-                "cutoff": "PolynomialCutoff",
-                "p": 5,
-            },
-        },
+        "architecture": backbone["architecture"],
         "oxidation_state_mixer": {
             "type": "SumOxidationStateMixer",
             "embedding": initial_oxidation,
         },
         "sources": sources,
-        "electrostatics": {
-            "density_max_l": 1,
-            "density_smearing_width": _positive(
-                energy.density_smearing_width, "density smearing width"
-            ),
-            "include_self_interaction": bool(energy.include_self_interaction),
-            "default_pbc_handling": energy.pbc_handling,
-            "density_coefficient_order": ["q", "dipole_y", "dipole_z", "dipole_x"],
-        },
+        "electrostatics": backbone["electrostatics"],
     }
 
 
@@ -517,15 +543,16 @@ def _electrostatic_energy_parameters(energy):
     return result
 
 
-def _learned_parameters_and_splines(model, output, num_spline_points, r_min):
+def _backbone_parameters_and_splines(model, output, num_spline_points, r_min, hidden):
+    """Backbone and electrostatics parameters shared by the LSC and VariationalQuadratic
+    exporters. Returns the spline radii (also used for the LSC source splines)."""
     from .extract_mace_data import symmetric_contraction
-    from .extract_mace_polar import _linear, _modulation
+    from .extract_mace_polar import _linear
 
     if any(not torch.isfinite(p).all() for p in model.parameters()):
         raise ValueError("Invalid LSC model: nonfinite learned parameters")
     indices = output["source_element_indices"]
     attrs = torch.eye(len(model.atomic_numbers), dtype=torch.float64)[indices]
-    hidden = model.hidden_irreps
     radii = np.linspace(r_min, output["r_cut"], num_spline_points)
     with torch.no_grad():
         output["node_embedding"] = model.node_embedding(attrs).tolist()
@@ -535,12 +562,8 @@ def _learned_parameters_and_splines(model, output, num_spline_points, r_min):
     # These LSC radial functions are species-independent. Keep Polar's outer
     # table dimension, storing one shared table rather than duplicating pairs.
     output["radial_pair_dependent"] = False
-    embedding = model.oxidation_state_mixer.ox_embedding
-    output["oxidation_state_mixer"]["embedding"]["linear"] = _linear(
-        embedding.oxidation_state_linear, "8x0e", "128x0e"
-    )
-    for t, (interaction, product, readout, source) in enumerate(
-        zip(model.interactions, model.products, model.readouts, model.lr_source_maps)
+    for t, (interaction, product, readout) in enumerate(
+        zip(model.interactions, model.products, model.readouts)
     ):
         radial = _radial_spline(model, interaction.conv_tp_weights, radii)
         output[f"radial_spline_values_{t}"] = [radial["radial_spline_values"]]
@@ -582,6 +605,24 @@ def _learned_parameters_and_splines(model, output, num_spline_points, r_min):
             }
         else:
             output[f"readout_{t}"] = _linear(readout.linear, hidden, "0e")
+    output["electrostatics"]["energy_parameters"] = _electrostatic_energy_parameters(
+        model.coulomb_energy
+    )
+    return radii
+
+
+def _learned_parameters_and_splines(model, output, num_spline_points, r_min):
+    from .extract_mace_polar import _linear, _modulation
+
+    hidden = model.hidden_irreps
+    radii = _backbone_parameters_and_splines(
+        model, output, num_spline_points, r_min, hidden
+    )
+    embedding = model.oxidation_state_mixer.ox_embedding
+    output["oxidation_state_mixer"]["embedding"]["linear"] = _linear(
+        embedding.oxidation_state_linear, "8x0e", "128x0e"
+    )
+    for t, source in enumerate(model.lr_source_maps):
         exported_source = output["sources"][t]
         exported_source["oxidation_embedding"]["linear"] = _linear(
             source.oxidation_state_linear, "8x0e", "128x0e"
@@ -600,22 +641,14 @@ def _learned_parameters_and_splines(model, output, num_spline_points, r_min):
             source.multipole_block.linear, hidden, model.charges_irreps
         )
         exported_source["zero_charges"] = bool(source.multipole_block.zero_charges)
-    output["electrostatics"]["energy_parameters"] = _electrostatic_energy_parameters(
-        model.coulomb_energy
-    )
     output["export_status"] = "parameters_and_splines"
 
 
-def extract_mace_data_lsc(
-    model,
-    atomic_numbers,
-    num_spline_points=1024,
-    r_min=0.5,
-    head=None,
-    compression_margin=None,
+def _export_header(
+    model, atomic_numbers, num_spline_points, r_min, head, compression_margin, model_type
 ):
-    """Export the supported LSC local neural model using Polar's conventions."""
-    sections = validate_lsc_architecture(model)
+    """Check the export options and build the common JSON header (shared by the
+    LSC and VariationalQuadratic exporters)."""
     if head is not None and head != model.heads[0]:
         raise ValueError(
             f"Unknown LSC head {head!r}; available head: {model.heads[0]!r}"
@@ -649,7 +682,7 @@ def extract_mace_data_lsc(
     output = {
         # Match extract_mace_data_polar's common model header and conventions.
         "format_version": 3,
-        "model_type": "LocalSplitCharges",
+        "model_type": model_type,
         "num_channels": 128,
         "r_cut": r_cut,
         "l_max": 3,
@@ -668,7 +701,29 @@ def extract_mace_data_lsc(
             "num_spline_points": int(num_spline_points),
             "r_min": float(r_min),
         },
-        **sections,
     }
+    return output
+
+
+def extract_mace_data_lsc(
+    model,
+    atomic_numbers,
+    num_spline_points=1024,
+    r_min=0.5,
+    head=None,
+    compression_margin=None,
+):
+    """Export the supported LSC local neural model using Polar's conventions."""
+    sections = validate_lsc_architecture(model)
+    output = _export_header(
+        model,
+        atomic_numbers,
+        num_spline_points,
+        r_min,
+        head,
+        compression_margin,
+        "LocalSplitCharges",
+    )
+    output.update(sections)
     _learned_parameters_and_splines(model, output, num_spline_points, r_min)
     return output

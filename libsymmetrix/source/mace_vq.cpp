@@ -1,9 +1,12 @@
 #include "mace_vq.hpp"
 
+#include <cmath>
 #include <fstream>
+#include <limits>
 
 #include "mace_lsc_backbone.hpp"
 #include "mace_lsc_mesh.hpp"
+#include "mace_vq_solver.hpp"
 
 namespace {
 
@@ -129,6 +132,18 @@ struct MACEVQ::Parameters {
     std::vector<double> positions;
     // Per-atom head outputs of the last charge stage (kept for the reverse pass).
     std::vector<double> a, b, w, raw, z1;
+    // Last energy evaluation: electrostatics of the final density (energy and full derivatives, reused by the
+    // reverse pass), cell, pbc, resolved context, whether the slab correction applies, and the total field
+    // (external + slab field (0, 0, c M_z / V)) acting on D(p).
+    LSCElectrostaticsResult final_electrostatics;
+    std::array<double, 9> energy_cell{};
+    std::array<bool, 3> energy_pbc{};
+    LSCElectrostaticsContext energy_context;
+    bool energy_slab = false;
+    std::array<double, 3> external_field{}, total_field{};
+    // Warm start: dp of the previous solve and the species list it belongs to.
+    std::vector<double> warm_dp;
+    std::vector<int> warm_types;
 };
 
 MACEVQ::MACEVQ(std::string filename) : parameters(std::make_unique<Parameters>())
@@ -190,10 +205,41 @@ bool MACEVQ::can_evaluate_energy() const
 
 void MACEVQ::clear_charge_results()
 {
+    clear_energy_results();
     has_charge_results = false;
     formal_density.clear();
     hardness.clear();
     drive.clear();
+}
+
+void MACEVQ::clear_energy_results()
+{
+    has_energy_results = false;
+    energy = electrostatic_energy = slab_energy = field_energy = hardness_energy = 0.0;
+    density_coefficients.clear();
+    delta_density.clear();
+    partial_charges.clear();
+    partial_dipoles.clear();
+    dipole = {};
+    vq_mu = fermi_level = cg_residual = 0.0;
+    cg_iterations = 0;
+}
+
+void MACEVQ::set_vq_inputs(std::span<const int> mask, double charge)
+{
+    vq_errors([&] {
+        for (int value : mask) require(value == 0 or value == 1, "fixed_charge_mask", "expected 0 or 1 per atom");
+        require(finite_value(charge), "total_charge", "expected a finite number");
+        fixed_charge_mask.assign(mask.begin(), mask.end());
+        total_charge = charge;
+        return 0;
+    });
+}
+
+void MACEVQ::reset_vq_warm_start()
+{
+    parameters->warm_dp.clear();
+    parameters->warm_types.clear();
 }
 
 void MACEVQ::compute_local(std::span<const int> node_types, std::span<const int> senders,
@@ -265,36 +311,161 @@ LSCElectrostaticsResult MACEVQ::evaluate_direct_electrostatics(std::span<const d
     });
 }
 
+void MACEVQ::coulomb_operator(std::span<const double> v, const std::array<double, 9>& cell,
+    const std::array<bool, 3>& pbc, const LSCElectrostaticsContext& context, bool slab, std::vector<double>& out) const
+{
+    const auto& positions = parameters->positions;
+    const size_t n = positions.size() / 3;
+    if (parameters->electrostatics_hook) {
+        // The hook returns full derivatives of E_Coul(p = v).
+        auto result = parameters->electrostatics_hook({positions, v, context});
+        validate_lsc_electrostatics_result(result, n);
+        out = std::move(result.density_gradient);
+    } else {
+        out = backbone_direct_electrostatics(*this, parameters->electrostatics.get(), positions, v, cell, pbc,
+                                             context.mode).density_gradient;
+    }
+    // graph_longrange mixed_periodic slab term, (field_constant/2V) M_z^2 with M_z = sum_i (q_i z_i + d_z,i):
+    // its gradient is (field_constant/V) M_z [z_i, 0, 1, 0] (density order [q, dy, dz, dx]).
+    if (slab) {
+        const double volume = reciprocal_cell(cell, kspace_cutoff).volume;
+        double moment = 0.0;
+        for (size_t i = 0; i < n; ++i) moment += v[4 * i] * positions[3 * i + 2] + v[4 * i + 2];
+        const double k = parameters->electrostatics->field_constant * moment / volume;
+        for (size_t i = 0; i < n; ++i) {
+            out[4 * i] += k * positions[3 * i + 2];
+            out[4 * i + 2] += k;
+        }
+    }
+}
+
 std::vector<double> MACEVQ::coulomb_apply(std::span<const double> v, const std::array<double, 9>& cell,
     const std::array<bool, 3>& pbc, const std::string& pbc_handling) const
 {
     return vq_errors([&] {
         require(has_charge_results, "stages", "evaluate charges before coulomb_apply (positions of the charge stage)");
-        const auto& positions = parameters->positions;
-        const size_t n = positions.size() / 3;
-        require(v.size() == 4 * n, "coulomb_apply", "expected v[N,4] for the atoms of the charge stage");
-        const auto context = electrostatics_context(cell, pbc, pbc_handling);
+        require(v.size() == parameters->positions.size() / 3 * 4, "coulomb_apply",
+                "expected v[N,4] for the atoms of the charge stage");
+        const auto context = backbone_electrostatics_context(*this, parameters->electrostatics.get(), cell, pbc,
+                                                             pbc_handling);
         std::vector<double> out;
-        if (parameters->electrostatics_hook) {
-            // The hook returns full derivatives of E_Coul(p = v).
-            auto result = parameters->electrostatics_hook({positions, v, context});
-            validate_lsc_electrostatics_result(result, n);
-            out = std::move(result.density_gradient);
-        } else {
-            out = evaluate_direct_electrostatics(positions, v, cell, pbc, context.mode).density_gradient;
+        coulomb_operator(v, cell, pbc, context, context.mode == "mixed_periodic" and slab_pbc(pbc), out);
+        return out;
+    });
+}
+
+void MACEVQ::compute_energy(std::span<const int> node_types, std::span<const int> senders,
+    std::span<const int> receivers, std::span<const double> edge_vectors, std::span<const double> positions,
+    const std::array<double, 9>& cell, const std::array<bool, 3>& pbc, const std::string& pbc_handling,
+    const std::array<double, 3>& external_field)
+{
+    vq_errors([&] {
+        for (double value : external_field) require(finite_value(value), "external_field", "expected finite components");
+        compute_charges(node_types, senders, receivers, edge_vectors, positions);
+        auto& P = *parameters;
+        const int n = P.graph.n;
+        const size_t m = size_t(n) * 4;
+        const auto context = backbone_electrostatics_context(*this, P.electrostatics.get(), cell, pbc, pbc_handling);
+        const bool slab = context.mode == "mixed_periodic" and slab_pbc(pbc);
+        const bool use_mask = fix_monopoles and not fixed_charge_mask.empty();
+        require(not use_mask or fixed_charge_mask.size() == size_t(n), "fixed_charge_mask",
+                "expected one entry per atom (set_vq_inputs)");
+
+        // keep: 1 on free coefficients; e: 1 on free monopoles; t: charge to distribute over the free monopoles.
+        std::vector<double> keep(m, 1.0), e(m, 0.0), b(m), v_ext(m), Jp0;
+        for (int i = 0; i < n; ++i) {
+            if (use_mask and fixed_charge_mask[i]) keep[4 * i] = 0.0;
+            e[4 * i] = keep[4 * i];
+            // v_ext = dE_ext/dp with E_ext = field . (sum_i q_i r_i + sum_i d_i): [E.r_i, E_y, E_z, E_x].
+            v_ext[4 * i] = external_field[0] * positions[3 * i] + external_field[1] * positions[3 * i + 1]
+                           + external_field[2] * positions[3 * i + 2];
+            v_ext[4 * i + 1] = external_field[1];
+            v_ext[4 * i + 2] = external_field[2];
+            v_ext[4 * i + 3] = external_field[0];
         }
-        // graph_longrange mixed_periodic slab term, (field_constant/2V) M_z^2 with M_z = sum_i (q_i z_i + d_z,i):
-        // its gradient is (field_constant/V) M_z [z_i, 0, 1, 0] (density order [q, dy, dz, dx]).
-        if (context.mode == "mixed_periodic" and slab_pbc(pbc)) {
-            const double volume = reciprocal_cell(cell, kspace_cutoff).volume;
-            double moment = 0.0;
-            for (size_t i = 0; i < n; ++i) moment += v[4 * i] * positions[3 * i + 2] + v[4 * i + 2];
-            const double k = parameters->electrostatics->field_constant * moment / volume;
-            for (size_t i = 0; i < n; ++i) {
-                out[4 * i] += k * positions[3 * i + 2];
-                out[4 * i + 2] += k;
+        double t = total_charge;
+        for (int i = 0; i < n; ++i) t -= formal_density[4 * i];
+        coulomb_operator(formal_density, cell, pbc, context, slab, Jp0);
+        for (size_t k = 0; k < m; ++k) b[k] = -keep[k] * (Jp0[k] + v_ext[k] + drive[k]);
+
+        // A v = K (J + F) K v.
+        std::vector<double> kv(m), Jv;
+        auto apply = [&](const std::vector<double>& v, std::vector<double>& out) {
+            for (size_t k = 0; k < m; ++k) kv[k] = keep[k] * v[k];
+            coulomb_operator(kv, cell, pbc, context, slab, Jv);
+            out.resize(m);
+            #pragma omp parallel for
+            for (int i = 0; i < n; ++i) {
+                const double* f = hardness.data() + 16 * long(i);
+                for (int r = 0; r < 4; ++r) {
+                    double fv = 0.0;
+                    for (int c = 0; c < 4; ++c) fv += f[4 * r + c] * kv[4 * i + c];
+                    out[4 * i + r] = keep[4 * i + r] * (Jv[4 * i + r] + fv);
+                }
+            }
+        };
+        std::vector<double> dp;
+        if (cg_warm_start and P.warm_dp.size() == m and P.warm_types == P.graph.types) dp = P.warm_dp;
+        else dp.assign(m, 0.0);
+        const auto solve = vq_projected_cg(apply, b, e, keep, t, dp, cg_tol, cg_max_iter);
+        for (double value : dp) require(finite_value(value), "delta_density", "nonfinite solution");
+        P.warm_dp = dp;
+        P.warm_types = P.graph.types;
+        cg_iterations = solve.iterations;
+        cg_residual = solve.relative_residual;
+        vq_mu = solve.mu;
+        fermi_level = solve.mu + fermi_level_offset;
+
+        // Outputs at p = p0 + dp.
+        delta_density = dp;
+        density_coefficients.resize(m);
+        for (size_t k = 0; k < m; ++k) density_coefficients[k] = formal_density[k] + dp[k];
+        partial_charges.resize(n);
+        partial_dipoles.resize(size_t(n) * 3);
+        dipole = {};
+        constexpr int cartesian[3] = {3, 1, 2};
+        for (int i = 0; i < n; ++i) {
+            partial_charges[i] = density_coefficients[4 * i];
+            for (int d = 0; d < 3; ++d) {
+                partial_dipoles[3 * i + d] = density_coefficients[4 * i + cartesian[d]];
+                dipole[d] += partial_charges[i] * positions[3 * i + d] + partial_dipoles[3 * i + d];
             }
         }
-        return out;
+        if (P.electrostatics_hook) {
+            P.final_electrostatics = P.electrostatics_hook({P.positions, density_coefficients, context});
+            validate_lsc_electrostatics_result(P.final_electrostatics, n);
+        } else {
+            P.final_electrostatics = backbone_direct_electrostatics(*this, P.electrostatics.get(), P.positions,
+                                                                    density_coefficients, cell, pbc, context.mode);
+        }
+        electrostatic_energy = P.final_electrostatics.energy;
+        field_energy = external_field[0] * dipole[0] + external_field[1] * dipole[1] + external_field[2] * dipole[2];
+        P.total_field = external_field;
+        slab_energy = 0.0;
+        if (slab) {
+            // graph_longrange slab_dipole_correction_energy = field_constant M_z^2 / (2V); its gradient is that of
+            // a constant field (0, 0, field_constant M_z / V) on D(p).
+            const double slab_field = P.electrostatics->field_constant * dipole[2] / reciprocal_cell(cell, kspace_cutoff).volume;
+            slab_energy = 0.5 * slab_field * dipole[2];
+            P.total_field[2] += slab_field;
+        }
+        hardness_energy = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double* f = hardness.data() + 16 * long(i);
+            for (int r = 0; r < 4; ++r) {
+                double fv = 0.0;
+                for (int c = 0; c < 4; ++c) fv += f[4 * r + c] * dp[4 * i + c];
+                hardness_energy += 0.5 * dp[4 * i + r] * fv + drive[4 * i + r] * dp[4 * i + r];
+            }
+        }
+        energy = local_energy + electrostatic_energy + slab_energy + field_energy + hardness_energy;
+        require(finite_value(energy), "energy", "nonfinite prediction");
+        P.energy_cell = cell;
+        P.energy_pbc = pbc;
+        P.energy_context = context;
+        P.energy_slab = slab;
+        P.external_field = external_field;
+        has_energy_results = true;
+        return 0;
     });
 }

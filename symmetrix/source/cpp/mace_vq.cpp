@@ -140,6 +140,53 @@ void bind_mace_vq(py::module_& m)
             return per_atom(result, {4});
         }, py::arg("v"), py::arg("cell"), py::arg("pbc"), py::arg("pbc_handling") = "",
         "J v = dE_Coul/dp at p = v [N,4] for the positions of the last charge stage (with the mixed_periodic slab term).")
+        .def("set_vq_inputs", [](MACEVQ& self, const py::object& mask, double total_charge) {
+            std::vector<int> values;
+            if (not mask.is_none()) values = indices(py::array(mask), "fixed_charge_mask");
+            self.set_vq_inputs(values, total_charge);
+        }, py::arg("fixed_charge_mask"), py::arg("total_charge") = 0.0,
+        "Inputs of the next solves: fixed_charge_mask (0/1 per atom, or None/empty = nothing frozen; applied only for "
+        "fix_monopoles models) and the total charge (e).")
+        .def("reset_vq_warm_start", &MACEVQ::reset_vq_warm_start)
+        .def_readonly("total_charge", &MACEVQ::total_charge)
+        .def_readonly("fixed_charge_mask", &MACEVQ::fixed_charge_mask)
+        .def_readwrite("cg_tol", &MACEVQ::cg_tol, "Stop at |P r| <= cg_tol |P b| (default 1e-6).")
+        .def_readwrite("cg_max_iter", &MACEVQ::cg_max_iter)
+        .def_readwrite("cg_warm_start", &MACEVQ::cg_warm_start)
+        .def("compute_energy", [](MACEVQ& self, py::array node_types, py::array edge_index, py::array edge_vectors,
+                                  py::array positions, py::array cell, py::array pbc, const std::string& pbc_handling,
+                                  const std::array<double, 3>& external_field) {
+            const auto graph = graph_input(node_types, edge_index, edge_vectors);
+            const auto xyz = positions_input(positions, node_types.size());
+            const auto box = cell_input(cell);
+            const auto flags = pbc_input(pbc);
+            py::gil_scoped_release release;
+            self.compute_energy(graph.types, graph.senders(), graph.receivers(),
+                                std::span<const double>(graph.vectors.data(), graph.vectors.size()),
+                                std::span<const double>(xyz.data(), xyz.size()), box, flags, pbc_handling, external_field);
+            return self.energy;
+        }, py::arg("node_types"), py::arg("edge_index"), py::arg("edge_vectors"), py::arg("positions"),
+        py::arg("cell"), py::arg("pbc"), py::arg("pbc_handling") = "",
+        py::arg("external_field") = std::array<double, 3>{0, 0, 0},
+        "Charges stage, constant-charge solve and total energy (eV).")
+        .def_readonly("energy", &MACEVQ::energy)
+        .def_readonly("electrostatic_energy", &MACEVQ::electrostatic_energy)
+        .def_readonly("slab_energy", &MACEVQ::slab_energy)
+        .def_readonly("field_energy", &MACEVQ::field_energy)
+        .def_readonly("hardness_energy", &MACEVQ::hardness_energy)
+        .def_readonly("has_energy_results", &MACEVQ::has_energy_results)
+        .def_property_readonly("density_coefficients",
+            [](const MACEVQ& self) { return per_atom(self.density_coefficients, {4}); }, "p = p0 + dp [N,4].")
+        .def_property_readonly("delta_density",
+            [](const MACEVQ& self) { return per_atom(self.delta_density, {4}); }, "dp [N,4].")
+        .def_readonly("partial_charges", &MACEVQ::partial_charges)
+        .def_property_readonly("partial_dipoles",
+            [](const MACEVQ& self) { return per_atom(self.partial_dipoles, {3}); }, "Atomic dipoles [N,3] (xyz).")
+        .def_readonly("dipole", &MACEVQ::dipole)
+        .def_readonly("vq_mu", &MACEVQ::vq_mu)
+        .def_readonly("fermi_level", &MACEVQ::fermi_level)
+        .def_readonly("cg_iterations", &MACEVQ::cg_iterations)
+        .def_readonly("cg_residual", &MACEVQ::cg_residual)
         .def_property_readonly("has_electrostatics_hook", &MACEVQ::has_electrostatics_hook)
         .def("set_mesh_electrostatics", &MACEVQ::set_mesh_electrostatics, py::arg("spacing") = .7, py::arg("order") = 8,
              "Use the native CPU mesh for the Coulomb operator, energy and derivatives (periodic cells and slabs).")

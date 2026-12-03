@@ -61,6 +61,36 @@ public:
     std::vector<double> coulomb_apply(std::span<const double> v, const std::array<double, 9>& cell,
         const std::array<bool, 3>& pbc, const std::string& pbc_handling = "") const;
 
+    // Inputs of the constant-charge solve, used by the following energy evaluations. fixed_charge_mask: one 0/1
+    // per atom (1 = monopole frozen at its formal charge), applied only for fix_monopoles models (as mace-tools);
+    // an empty mask freezes nothing. total_charge in e.
+    void set_vq_inputs(std::span<const int> fixed_charge_mask, double total_charge);
+    double total_charge = 0.0;
+    std::vector<int> fixed_charge_mask;
+    double cg_tol = 1e-6;       // stop at |P r| <= cg_tol |P b| (projected residual; P removes the constraint direction)
+    int cg_max_iter = 2000;
+    bool cg_warm_start = true;  // start from the previous dp when the species list is unchanged
+    void reset_vq_warm_start();
+
+    // Energy (eV): charges stage, constrained solve, then
+    // E = E_local + E_Coul(p) [+ slab correction] + field . D(p) + sum_i (1/2 dp_i F_i dp_i + chi_i . dp_i).
+    // cell rows are lattice vectors; pbc T T T, T T F (slab: mixed_periodic adds the z dipole correction) or F F F.
+    void compute_energy(std::span<const int> node_types, std::span<const int> senders,
+                        std::span<const int> receivers, std::span<const double> edge_vectors,
+                        std::span<const double> positions, const std::array<double, 9>& cell,
+                        const std::array<bool, 3>& pbc, const std::string& pbc_handling,
+                        const std::array<double, 3>& external_field);
+    double energy = 0.0, electrostatic_energy = 0.0, slab_energy = 0.0, field_energy = 0.0, hardness_energy = 0.0;
+    // p = p0 + dp (4N), dp (4N), charges p_q (N), Cartesian atomic dipoles (N x 3, xyz) and the total dipole
+    // D(p) = sum_i q_i r_i + sum_i d_i (xyz, e Angstrom).
+    std::vector<double> density_coefficients, delta_density, partial_charges, partial_dipoles;
+    std::array<double, 3> dipole = {};
+    // Lagrange multiplier of the total-charge constraint and Fermi level mu + fermi_level_offset (eV); both NaN
+    // when no monopole is free. Solver iterations and final relative projected residual.
+    double vq_mu = 0.0, fermi_level = 0.0, cg_residual = 0.0;
+    int cg_iterations = 0;
+    bool has_energy_results = false;
+
     // Electrostatics: direct sums by default; a hook (full derivatives, as for MACELSC) or the native CPU mesh.
     void set_electrostatics_hook(LSCElectrostaticsHook hook);
     bool has_electrostatics_hook() const;
@@ -78,4 +108,10 @@ private:
     std::unique_ptr<Parameters> parameters;
     void load(const std::string& filename);
     void clear_charge_results();
+    void clear_energy_results();
+    // out = J v for the positions of the charge stage, context from electrostatics_context; slab adds the
+    // mixed_periodic z dipole term.
+    void coulomb_operator(std::span<const double> v, const std::array<double, 9>& cell,
+        const std::array<bool, 3>& pbc, const LSCElectrostaticsContext& context, bool slab,
+        std::vector<double>& out) const;
 };

@@ -27,6 +27,7 @@
 #include "mace_lsc_electrostatics.hpp"
 #include "mace_polar.hpp"  // no include guard: include it only through this header
 #include "nlohmann/json.hpp"
+#include "sphericart.hpp"
 
 namespace {
 using json = nlohmann::json;
@@ -1007,5 +1008,101 @@ LSCElectrostaticsResult backbone_direct_electrostatics(const Model& m, const Ele
                           result.density_gradient, result.position_gradient, result.strain_derivative);
     }
     return result;
+}
+
+// ---- Single-process pipeline of the two interaction layers on one graph (no MPI ghosts). Used by MACEVQ.
+// MACELSC keeps its own staged version (prepare_graph, compute_first/second_layer, compute_readouts in
+// mace_lsc.cpp), which does the same operations in the same order. Templates, so they add no code where unused. ----
+
+struct BackboneGraph {
+    int n = 0, count = 0;
+    std::vector<int> types, senders, receivers;
+    std::vector<double> vectors, radii, Y;
+    // Edges grouped by receiver (starts/edges) and by sender (outgoing_starts/outgoing_edges).
+    std::vector<int> starts, edges, outgoing_starts, outgoing_edges;
+};
+
+// Validate a one-process graph (senders and receivers are atom indices in [0, N)), and prepare edge lengths,
+// spherical harmonics and the projected radial splines. Checks as in MACELSC::prepare_graph.
+template <class Model>
+BackboneGraph prepare_backbone_graph(const Model& m, std::array<Layer, 2>& layers, std::span<const int> node_types,
+    std::span<const int> senders, std::span<const int> receivers, std::span<const double> edge_vectors)
+{
+    require(node_types.size() <= std::numeric_limits<int>::max(), "node_types", "too many nodes");
+    require(senders.size() == receivers.size() and senders.size() <= std::numeric_limits<int>::max(),
+            "edge_index", "inconsistent or excessive edge counts");
+    require(edge_vectors.size() == 3 * senders.size(), "edge_vectors", "expected one xyz vector per edge");
+    BackboneGraph g;
+    g.n = node_types.size();
+    g.count = senders.size();
+    const int n = g.n, count = g.count;
+    for (int type : node_types) require(type >= 0 and type < m.num_elements, "node_types", "species index is out of range");
+    g.types.assign(node_types.begin(), node_types.end());
+    g.senders.assign(senders.begin(), senders.end());
+    g.receivers.assign(receivers.begin(), receivers.end());
+    g.vectors.assign(edge_vectors.begin(), edge_vectors.end());
+    g.radii.resize(count);
+    g.starts.assign(size_t(n) + 1, 0);
+    g.outgoing_starts.assign(size_t(n) + 1, 0);
+    for (int e = 0; e < count; ++e) {
+        require(senders[e] >= 0 and senders[e] < n and receivers[e] >= 0 and receivers[e] < n,
+                "edge_index", "atom index is out of range");
+        for (int d = 0; d < 3; ++d)
+            require(finite_value(edge_vectors[long(e) * 3 + d]), "edge_vectors", "expected finite coordinates");
+        g.radii[e] = std::hypot(edge_vectors[long(e) * 3], edge_vectors[long(e) * 3 + 1], edge_vectors[long(e) * 3 + 2]);
+        require(finite_value(g.radii[e]) and g.radii[e] >= m.radial_spline_r_min and g.radii[e] <= m.r_cut,
+                "edge_vectors", "edge distance is outside [r_min, r_cut]");
+        ++g.starts[receivers[e] + 1];
+        ++g.outgoing_starts[senders[e] + 1];
+    }
+    std::partial_sum(g.starts.begin(), g.starts.end(), g.starts.begin());
+    std::partial_sum(g.outgoing_starts.begin(), g.outgoing_starts.end(), g.outgoing_starts.begin());
+    g.edges.resize(count);
+    g.outgoing_edges.resize(count);
+    std::vector<int> cursor = g.starts, outgoing_cursor = g.outgoing_starts;
+    for (int e = 0; e < count; ++e) {
+        g.edges[cursor[receivers[e]]++] = e;
+        g.outgoing_edges[outgoing_cursor[senders[e]]++] = e;
+    }
+    g.Y.resize(long(count) * 16);
+    if (count > 0) {
+        sphericart::SphericalHarmonics<double> harmonics(3);
+        harmonics.compute_array(edge_vectors.data(), edge_vectors.size(), g.Y.data(), g.Y.size());
+        // sphericart's integral harmonics with xyz match e3nn's harmonics with the model's [y,z,x] permutation;
+        // the exported radial scale 2*sqrt(pi) supplies e3nn's component normalization (as in MACELSC).
+        for (auto& layer : layers) prepare_radial(layer.radial, m.radial_spline_r_min, m.r_cut);
+    }
+    return g;
+}
+
+// Both layers and the energy readouts. initial_features = species embedding (+ species_offset[type] if given,
+// num_elements x C). Writes m.initial_features, A0, A1, M0, M1, H1, H2, layer_node_energies, local_node_energies
+// and local_energy.
+template <class Model>
+void backbone_forward(Model& m, std::array<Layer, 2>& layers, const BackboneGraph& g,
+                      const std::vector<double>& species_offset = {})
+{
+    const int n = g.n;
+    m.initial_features.clear(); m.A0.clear(); m.A1.clear(); m.M0.clear(); m.M1.clear(); m.H1.clear(); m.H2.clear();
+    m.local_node_energies.clear();
+    for (auto& energies : m.layer_node_energies) energies.clear();
+    m.local_energy = 0.0;
+    if (n == 0) return;
+    m.initial_features.resize(long(n) * C);
+    for (int i = 0; i < n; ++i)
+        for (int u = 0; u < C; ++u)
+            m.initial_features[long(i) * C + u] = m.node_embedding[g.types[i]][u]
+                + (species_offset.empty() ? 0.0 : species_offset[g.types[i] * C + u]);
+    compute_layer(layers[0], g.types, g.senders, g.starts, g.edges, g.radii, g.Y, m.initial_features, m.A0, m.M0, m.H1);
+    compute_layer(layers[1], g.types, g.senders, g.starts, g.edges, g.radii, g.Y, m.H1, m.A1, m.M1, m.H2);
+    m.layer_node_energies[0].resize(n);
+    m.layer_node_energies[1].resize(n);
+    layers[0].readout.forward(n, m.H1.data(), 4 * C, m.layer_node_energies[0].data());
+    layers[1].readout.forward(n, m.H2.data(), 4 * C, m.layer_node_energies[1].data());
+    m.local_node_energies.resize(n);
+    for (int i = 0; i < n; ++i)
+        m.local_node_energies[i] = m.atomic_energies[g.types[i]] + m.layer_node_energies[0][i] + m.layer_node_energies[1][i];
+    m.local_energy = std::accumulate(m.local_node_energies.begin(), m.local_node_energies.end(), 0.0);
+    require(finite_value(m.local_energy), "local_energy", "nonfinite local prediction");
 }
 } // namespace

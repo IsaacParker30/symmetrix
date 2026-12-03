@@ -11,6 +11,7 @@ void bind_mace(py::module_ &m);
 void bind_mace_lsc(py::module_ &m);
 void bind_mace_lsc_mesh(py::module_ &m);
 void bind_mace_lsc_cuda(py::module_ &m);
+void bind_mace_vq(py::module_ &m);
 void bind_mace_polar(py::module_ &m);
 void bind_multilayer_perceptron(py::module_ &m);
 void bind_multivariate_polynomial(py::module_ &m);
@@ -42,6 +43,7 @@ PYBIND11_MODULE(symmetrix, m)
     bind_mace_lsc(m);
     bind_mace_lsc_mesh(m);
     bind_mace_lsc_cuda(m);
+    bind_mace_vq(m);
     bind_mace_polar(m);
     bind_multilayer_perceptron(m);
     bind_multivariate_polynomial(m);

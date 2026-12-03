@@ -34,6 +34,7 @@ set(SYMMETRIX_SOURCE_FILES
     source/cubic_spline_set.cpp
     source/mace.cpp
     source/mace_lsc.cpp
+    source/mace_vq.cpp
     source/mace_lsc_cuda_parameters.cpp
     source/mace_polar.cpp
     source/multilayer_perceptron.cpp

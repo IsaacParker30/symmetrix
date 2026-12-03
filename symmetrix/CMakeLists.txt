@@ -57,6 +57,7 @@ set(SYMMETRIX_BINDINGS
     source/cpp/mace_lsc.cpp
     source/cpp/mace_lsc_mesh.cpp
     source/cpp/mace_lsc_cuda.cpp
+    source/cpp/mace_vq.cpp
     source/cpp/mace_polar.cpp
     source/cpp/multilayer_perceptron.cpp
     source/cpp/multivariate_polynomial.cpp

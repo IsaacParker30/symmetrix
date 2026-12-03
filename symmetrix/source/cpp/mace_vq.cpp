@@ -1,0 +1,168 @@
+#include <pybind11/pybind11.h>
+#include <pybind11/numpy.h>
+#include <pybind11/stl.h>
+
+#include <algorithm>
+#include <stdexcept>
+
+#include "mace_vq.hpp"
+#include "mace_lsc_electrostatics_bindings.hpp"
+#include "mace_lsc_graph_input.hpp"
+
+namespace py = pybind11;
+
+namespace {
+using namespace lsc_binding;
+
+std::array<double, 9> cell_input(const py::array& cell)
+{
+    if (cell.ndim() != 2 or cell.shape(0) != 3 or cell.shape(1) != 3)
+        throw py::value_error("MACEVQ: expected cell[3,3]");
+    const auto lattice = real_array(cell, "cell");
+    std::array<double, 9> box;
+    std::copy_n(lattice.data(), 9, box.begin());
+    return box;
+}
+
+std::array<bool, 3> pbc_input(const py::array& pbc)
+{
+    if (pbc.ndim() != 1 or pbc.size() != 3 or pbc.dtype().kind() != 'b')
+        throw py::value_error("MACEVQ: expected pbc[3] with boolean dtype");
+    const auto periodic = py::array_t<bool, py::array::c_style | py::array::forcecast>::ensure(pbc);
+    std::array<bool, 3> flags;
+    std::copy_n(periodic.data(), 3, flags.begin());
+    return flags;
+}
+
+RealArray positions_input(const py::array& positions, py::ssize_t n)
+{
+    if (positions.ndim() != 2 or positions.shape(0) != n or positions.shape(1) != 3)
+        throw py::value_error("MACEVQ: expected positions[N,3]");
+    return real_array(positions, "positions");
+}
+
+py::array_t<double> per_atom(const std::vector<double>& values, std::vector<py::ssize_t> trailing)
+{
+    py::ssize_t width = 1;
+    for (auto t : trailing) width *= t;
+    std::vector<py::ssize_t> shape = {py::ssize_t(values.size()) / width};
+    shape.insert(shape.end(), trailing.begin(), trailing.end());
+    py::array_t<double> out(shape);
+    std::copy(values.begin(), values.end(), out.mutable_data());
+    return out;
+}
+} // namespace
+
+void bind_mace_vq(py::module_& m)
+{
+    auto cls = py::class_<MACEVQ>(m, "MACEVQ",
+        "Native VariationalQuadratic (formal charge baseline) MACE evaluator, CPU float64, one process.");
+    cls.def(py::init<std::string>(), py::arg("filename"))
+        .def_readonly("format_version", &MACEVQ::format_version)
+        .def_readonly("model_type", &MACEVQ::model_type)
+        .def_readonly("charge_baseline", &MACEVQ::charge_baseline)
+        .def_readonly("export_status", &MACEVQ::export_status)
+        .def_readonly("head", &MACEVQ::head)
+        .def_readonly("num_elements", &MACEVQ::num_elements)
+        .def_readonly("source_num_elements", &MACEVQ::source_num_elements)
+        .def_readonly("source_element_indices", &MACEVQ::source_element_indices)
+        .def_readonly("num_channels", &MACEVQ::num_channels)
+        .def_readonly("num_interactions", &MACEVQ::num_interactions)
+        .def_readonly("l_max", &MACEVQ::l_max)
+        .def_readonly("L_max", &MACEVQ::L_max)
+        .def_readonly("feature_layout", &MACEVQ::feature_layout)
+        .def_readonly("atomic_numbers", &MACEVQ::atomic_numbers)
+        .def_readonly("atomic_energies", &MACEVQ::atomic_energies)
+        .def_readonly("formal_charges", &MACEVQ::formal_charges)
+        .def_readonly("node_embedding", &MACEVQ::node_embedding)
+        .def_readonly("r_cut", &MACEVQ::r_cut)
+        .def_readonly("radial_spline_r_min", &MACEVQ::radial_spline_r_min)
+        .def_readonly("radial_spline_scale", &MACEVQ::radial_spline_scale)
+        .def_readonly("interaction_radial_shapes", &MACEVQ::interaction_radial_shapes)
+        .def_readonly("kspace_cutoff", &MACEVQ::kspace_cutoff)
+        .def_readonly("density_smearing_width", &MACEVQ::density_smearing_width)
+        .def_readonly("include_self_interaction", &MACEVQ::include_self_interaction)
+        .def_readonly("default_pbc_handling", &MACEVQ::default_pbc_handling)
+        .def_readonly("hardness_max_l", &MACEVQ::hardness_max_l)
+        .def_readonly("linear_drive", &MACEVQ::linear_drive)
+        .def_readonly("fix_monopoles", &MACEVQ::fix_monopoles)
+        .def_readonly("hardness_eps", &MACEVQ::hardness_eps)
+        .def_readonly("fermi_level_offset", &MACEVQ::fermi_level_offset)
+        .def_property_readonly("energy_readout_weights", &MACEVQ::energy_readout_weights)
+        .def_property_readonly("can_evaluate_energy", &MACEVQ::can_evaluate_energy)
+        .def_readonly("has_local_results", &MACEVQ::has_local_results)
+        .def_readonly("has_charge_results", &MACEVQ::has_charge_results)
+        .def_readonly("initial_features", &MACEVQ::initial_features)
+        .def_readonly("A0", &MACEVQ::A0)
+        .def_readonly("A1", &MACEVQ::A1)
+        .def_readonly("M0", &MACEVQ::M0)
+        .def_readonly("M1", &MACEVQ::M1)
+        .def_readonly("H1", &MACEVQ::H1)
+        .def_readonly("H2", &MACEVQ::H2)
+        .def_readonly("local_node_energies", &MACEVQ::local_node_energies)
+        .def_readonly("layer_node_energies", &MACEVQ::layer_node_energies)
+        .def_readonly("local_energy", &MACEVQ::local_energy)
+        .def_property_readonly("formal_density", [](const MACEVQ& self) { return per_atom(self.formal_density, {4}); },
+            "p0 = [formal charge, 0, 0, 0] per atom [N,4] of the last charge stage.")
+        .def_property_readonly("hardness", [](const MACEVQ& self) { return per_atom(self.hardness, {4, 4}); },
+            "Hardness F_i [N,4,4] (density order q, dy, dz, dx) of the last charge stage.")
+        .def_property_readonly("drive", [](const MACEVQ& self) { return per_atom(self.drive, {4}); },
+            "Linear drive chi_i [N,4] (zero without a drive) of the last charge stage.")
+        .def("compute_local", [](MACEVQ& self, py::array node_types, py::array edge_index, py::array edge_vectors) {
+            const auto graph = graph_input(node_types, edge_index, edge_vectors);
+            py::gil_scoped_release release;
+            self.compute_local(graph.types, graph.senders(), graph.receivers(),
+                               std::span<const double>(graph.vectors.data(), graph.vectors.size()));
+            return self.local_energy;
+        }, py::arg("node_types"), py::arg("edge_index"), py::arg("edge_vectors"),
+        "Atomic reference plus local readout energies on a one-process directed graph; no electrostatics.")
+        .def("compute_charges", [](MACEVQ& self, py::array node_types, py::array edge_index,
+                                   py::array edge_vectors, py::array positions) {
+            const auto graph = graph_input(node_types, edge_index, edge_vectors);
+            const auto xyz = positions_input(positions, node_types.size());
+            py::gil_scoped_release release;
+            self.compute_charges(graph.types, graph.senders(), graph.receivers(),
+                                 std::span<const double>(graph.vectors.data(), graph.vectors.size()),
+                                 std::span<const double>(xyz.data(), xyz.size()));
+        }, py::arg("node_types"), py::arg("edge_index"), py::arg("edge_vectors"), py::arg("positions"),
+        "Local part, p0 and the hardness/drive heads for these positions. No solve.")
+        .def("coulomb_apply", [](const MACEVQ& self, const py::array& v, const py::array& cell,
+                                 const py::array& pbc, const std::string& mode) {
+            if (v.ndim() != 2 or v.shape(1) != 4) throw py::value_error("MACEVQ: expected v[N,4]");
+            const auto values = real_array(v, "v");
+            const auto box = cell_input(cell);
+            const auto flags = pbc_input(pbc);
+            std::vector<double> result;
+            {
+                py::gil_scoped_release release;
+                result = self.coulomb_apply({values.data(), size_t(values.size())}, box, flags, mode);
+            }
+            return per_atom(result, {4});
+        }, py::arg("v"), py::arg("cell"), py::arg("pbc"), py::arg("pbc_handling") = "",
+        "J v = dE_Coul/dp at p = v [N,4] for the positions of the last charge stage (with the mixed_periodic slab term).")
+        .def_property_readonly("has_electrostatics_hook", &MACEVQ::has_electrostatics_hook)
+        .def("set_mesh_electrostatics", &MACEVQ::set_mesh_electrostatics, py::arg("spacing") = .7, py::arg("order") = 8,
+             "Use the native CPU mesh for the Coulomb operator, energy and derivatives (periodic cells and slabs).")
+        .def("set_electrostatics_hook", [](MACEVQ& self, const py::object& callback) {
+            self.set_electrostatics_hook(electrostatics_python_hook(callback));
+        }, py::arg("callback"),
+        "Replace electrostatics with callback(request)->result (full derivatives, as for MACELSC); None restores direct.")
+        .def("evaluate_direct_electrostatics", [](const MACEVQ& self, py::array positions, py::array density,
+                                                  py::array cell, py::array pbc, const std::string& mode) {
+            if (density.ndim() != 2 or density.shape(1) != 4)
+                throw py::value_error("MACEVQ: expected density[N,4]");
+            const auto xyz = positions_input(positions, density.shape(0));
+            const auto rho = real_array(density, "density");
+            const auto box = cell_input(cell);
+            const auto flags = pbc_input(pbc);
+            LSCElectrostaticsResult result;
+            {
+                py::gil_scoped_release release;
+                result = self.evaluate_direct_electrostatics({xyz.data(), size_t(xyz.size())},
+                                                             {rho.data(), size_t(rho.size())}, box, flags, mode);
+            }
+            return electrostatics_result(result, size_t(positions.shape(0)));
+        }, py::arg("positions"), py::arg("density_coefficients"), py::arg("cell"), py::arg("pbc"),
+        py::arg("pbc_handling") = "",
+        "Direct electrostatic energy and gradients at fixed density, without changing model state or using a hook.");
+}

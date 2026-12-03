@@ -86,6 +86,45 @@ struct VQHeads {
             }
         }
     }
+
+    // Accumulates d(sum_i G_i)/dH into H_adj (N x 4C), G_i = 1/2 dp_i F_i dp_i + chi_i . dp_i at fixed dp
+    // (PLAN.md section 3 item 10; same formulas as the numpy adjoint checked against autograd in stage 3).
+    void reverse(int n, const std::vector<double>& dp, const std::vector<double>& a, const std::vector<double>& w,
+                 const std::vector<double>& raw, const std::vector<double>& z1, double* H_adj) const
+    {
+        std::vector<double> gs(long(n) * width, 0.0), gw(long(n) * 3, 0.0);
+        #pragma omp parallel for
+        for (int i = 0; i < n; ++i) {
+            const double* p = dp.data() + 4 * long(i);
+            const double dq = p[0];
+            const double* wi = w.data() + 3 * long(i);
+            const double gb = 0.5 * (p[1] * p[1] + p[2] * p[2] + p[3] * p[3]);
+            double ga = 0.5 * dq * dq;
+            if (order == 1) {
+                ga -= gb * (wi[0] * wi[0] + wi[1] * wi[1] + wi[2] * wi[2]) / (a[i] * a[i]);
+                for (int d = 0; d < 3; ++d) gw[3 * long(i) + d] = dq * p[1 + d] + gb * 2.0 * wi[d] / a[i];
+            }
+            // softplus' = sigmoid, and 1 above torch's threshold 20.
+            const double graw[2] = {ga * (raw[2 * i] > 20.0 ? 1.0 : sigmoid(raw[2 * i])),
+                                    gb * (raw[2 * i + 1] > 20.0 ? 1.0 : sigmoid(raw[2 * i + 1]))};
+            const double* z = z1.data() + long(i) * mid;
+            std::vector<double> gz(mid);
+            for (int o = 0; o < mid; ++o) {
+                const double sz = sigmoid(z[o]);
+                gz[o] = (graw[0] * w2[long(o) * 2] + graw[1] * w2[long(o) * 2 + 1]) * sz * (1.0 + z[o] * (1.0 - sz));
+            }
+            // Back to the scalar inputs (the one-hot inputs have no gradient).
+            double* g = gs.data() + long(i) * width;
+            for (int k = 0; k < width; ++k) {
+                double sum = 0.0;
+                for (int o = 0; o < mid; ++o) sum += gz[o] * w1[long(k) * mid + o];
+                g[k] = sum;
+            }
+        }
+        scalars.reverse(n, gs.data(), width, H_adj, 4 * C);
+        if (order == 1) w_readout.reverse(n, gw.data(), 3, H_adj, 4 * C);
+        if (drive) chi.reverse(n, dp.data(), 4, H_adj, 4 * C);
+    }
 };
 
 VQHeads vq_heads(const json& j, int num_elements, int source_num_elements, const std::vector<int>& source_indices)
@@ -212,8 +251,19 @@ void MACEVQ::clear_charge_results()
     drive.clear();
 }
 
+void MACEVQ::clear_force_results()
+{
+    has_force_results = has_stress_results = false;
+    forces.clear();
+    strain_derivative = {};
+    electrostatic_strain_derivative = {};
+    virial = {};
+    stress = {};
+}
+
 void MACEVQ::clear_energy_results()
 {
+    clear_force_results();
     has_energy_results = false;
     energy = electrostatic_energy = slab_energy = field_energy = hardness_energy = 0.0;
     density_coefficients.clear();
@@ -467,5 +517,72 @@ void MACEVQ::compute_energy(std::span<const int> node_types, std::span<const int
         P.external_field = external_field;
         has_energy_results = true;
         return 0;
+    });
+}
+
+void MACEVQ::compute_energy_forces(std::span<const int> node_types, std::span<const int> senders,
+    std::span<const int> receivers, std::span<const double> edge_vectors, std::span<const double> positions,
+    const std::array<double, 9>& cell, const std::array<bool, 3>& pbc, const std::string& pbc_handling,
+    const std::array<double, 3>& external_field, bool compute_stress)
+{
+    compute_energy(node_types, senders, receivers, edge_vectors, positions, cell, pbc, pbc_handling, external_field);
+    vq_errors([&] {
+        auto& P = *parameters;
+        const int n = P.graph.n;
+        // (a) Electrostatics at fixed p: position gradient and strain derivative of the hook / direct sum.
+        std::vector<double> position_adj = P.final_electrostatics.position_gradient;
+        electrostatic_strain_derivative = P.final_electrostatics.strain_derivative;
+        strain_derivative = electrostatic_strain_derivative;
+        // (b) Field terms with the full charges: E_tot . sum_i q_i r_i (E_tot = external + slab field). The slab
+        // correction c M_z^2/(2V) also has an explicit 1/V: dE/dstrain_aa = -slab_energy. No LSC slab_shear here:
+        // with the full charge this term already equals graph_longrange's sum q_i r_i under strain.
+        const auto& field = P.total_field;
+        for (int i = 0; i < n; ++i)
+            for (int d = 0; d < 3; ++d) {
+                const double g = partial_charges[i] * field[d];
+                position_adj[3 * i + d] += g;
+                for (int a = 0; a < 3; ++a) strain_derivative[3 * a + d] += positions[3 * i + a] * g;
+            }
+        for (int a = 0; a < 3; ++a) strain_derivative[4 * a] -= slab_energy;
+        // (c) Hardness and drive heads at fixed dp, then the backbone.
+        std::array<std::vector<double>, 2> H_adj;
+        H_adj[1].assign(long(n) * 4 * C, 0.0);
+        if (n > 0) P.heads.reverse(n, delta_density, P.a, P.w, P.raw, P.z1, H_adj[1].data());
+        std::vector<double> edge_adj;
+        backbone_reverse(*this, P.layers, P.graph, H_adj, edge_adj);
+        backbone_forces(P.graph, position_adj, edge_adj, cell, compute_stress, strain_derivative,
+                        electrostatic_strain_derivative, forces, virial, stress);
+        has_force_results = true;
+        has_stress_results = compute_stress;
+        return 0;
+    });
+}
+
+std::vector<double> MACEVQ::node_energies() const
+{
+    return vq_errors([&] {
+        require(has_energy_results, "energies", "evaluate the energy before partitioning it");
+        const auto& P = *parameters;
+        const int n = P.graph.n;
+        // Field partition: external field plus half the slab field (the slab energy is quadratic in M_z).
+        auto field = P.external_field;
+        field[2] += 0.5 * (P.total_field[2] - P.external_field[2]);
+        const auto& positions = P.positions;
+        const auto& gradient = P.final_electrostatics.density_gradient;
+        std::vector<double> out = local_node_energies;
+        constexpr int cartesian[3] = {3, 1, 2};
+        for (int i = 0; i < n; ++i) {
+            const double* p = density_coefficients.data() + 4 * long(i);
+            const double* dp = delta_density.data() + 4 * long(i);
+            const double* f = hardness.data() + 16 * long(i);
+            for (int r = 0; r < 4; ++r) {
+                out[i] += 0.5 * p[r] * gradient[4 * long(i) + r];
+                double fv = 0.0;
+                for (int c = 0; c < 4; ++c) fv += f[4 * r + c] * dp[c];
+                out[i] += 0.5 * dp[r] * fv + drive[4 * long(i) + r] * dp[r];
+            }
+            for (int d = 0; d < 3; ++d) out[i] += field[d] * (p[0] * positions[3 * i + d] + p[cartesian[d]]);
+        }
+        return out;
     });
 }

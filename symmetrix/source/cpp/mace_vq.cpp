@@ -169,6 +169,42 @@ void bind_mace_vq(py::module_& m)
         py::arg("cell"), py::arg("pbc"), py::arg("pbc_handling") = "",
         py::arg("external_field") = std::array<double, 3>{0, 0, 0},
         "Charges stage, constant-charge solve and total energy (eV).")
+        .def("compute_energy_forces", [](MACEVQ& self, py::array node_types, py::array edge_index,
+                                         py::array edge_vectors, py::array positions, py::array cell, py::array pbc,
+                                         const std::string& pbc_handling, const std::array<double, 3>& external_field,
+                                         bool compute_stress) {
+            const auto graph = graph_input(node_types, edge_index, edge_vectors);
+            const auto xyz = positions_input(positions, node_types.size());
+            const auto box = cell_input(cell);
+            const auto flags = pbc_input(pbc);
+            py::gil_scoped_release release;
+            self.compute_energy_forces(graph.types, graph.senders(), graph.receivers(),
+                                       std::span<const double>(graph.vectors.data(), graph.vectors.size()),
+                                       std::span<const double>(xyz.data(), xyz.size()), box, flags, pbc_handling,
+                                       external_field, compute_stress);
+            return self.energy;
+        }, py::arg("node_types"), py::arg("edge_index"), py::arg("edge_vectors"), py::arg("positions"),
+        py::arg("cell"), py::arg("pbc"), py::arg("pbc_handling") = "",
+        py::arg("external_field") = std::array<double, 3>{0, 0, 0}, py::arg("compute_stress") = false,
+        "Energy (eV) and Hellmann-Feynman forces; optionally ASE-order stress for a nonsingular cell.")
+        .def_property_readonly("forces", [](const MACEVQ& self) { return per_atom(self.forces, {3}); },
+            "Forces [N,3] (eV/A) of the last compute_energy_forces.")
+        .def_readonly("strain_derivative", &MACEVQ::strain_derivative)
+        .def_readonly("electrostatic_strain_derivative", &MACEVQ::electrostatic_strain_derivative)
+        .def_readonly("virial", &MACEVQ::virial)
+        .def_readonly("stress", &MACEVQ::stress)
+        .def_readonly("has_force_results", &MACEVQ::has_force_results)
+        .def_readonly("has_stress_results", &MACEVQ::has_stress_results)
+        .def("download_node_energies", [](const MACEVQ& self) {
+            std::vector<double> values;
+            {
+                py::gil_scoped_release release;
+                values = self.node_energies();
+            }
+            py::array_t<double> out(values.size());
+            std::copy(values.begin(), values.end(), out.mutable_data());
+            return out;
+        }, "Per-atom partition of the total energy (sums to energy).")
         .def_readonly("energy", &MACEVQ::energy)
         .def_readonly("electrostatic_energy", &MACEVQ::electrostatic_energy)
         .def_readonly("slab_energy", &MACEVQ::slab_energy)

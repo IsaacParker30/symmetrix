@@ -1105,4 +1105,77 @@ void backbone_forward(Model& m, std::array<Layer, 2>& layers, const BackboneGrap
     m.local_energy = std::accumulate(m.local_node_energies.begin(), m.local_node_energies.end(), 0.0);
     require(finite_value(m.local_energy), "local_energy", "nonfinite local prediction");
 }
+
+// Reverse of backbone_forward (after it, on the same graph). H_adj[t] holds extra adjoints dE/dH1, dE/dH2 (an
+// empty vector means zero); the energy readouts are added here. Accumulates dE/d(edge vector) into edge_adj (3E).
+// Same order as MACELSC reverse_charges (readout part), reverse_second_layer and reverse_first_layer.
+template <class Model>
+void backbone_reverse(const Model& m, std::array<Layer, 2>& layers, const BackboneGraph& g,
+                      std::array<std::vector<double>, 2>& H_adj, std::vector<double>& edge_adj)
+{
+    const int n = g.n, count = g.count;
+    edge_adj.resize(size_t(count) * 3, 0.0);
+    if (n == 0) return;
+    std::vector<double> Y(long(count) * 16), Y_grad(long(count) * 3 * 16);
+    if (count > 0) {
+        sphericart::SphericalHarmonics<double> harmonics(3);
+        harmonics.compute_array_with_gradients(g.vectors.data(), g.vectors.size(), Y.data(), Y.size(),
+                                               Y_grad.data(), Y_grad.size());
+    }
+    const std::vector<double> readout_adj(n, 1.0);
+    for (int t = 0; t < 2; ++t) {
+        if (H_adj[t].empty()) H_adj[t].assign(long(n) * 4 * C, 0.0);
+        layers[t].readout.reverse(n, (t == 0 ? m.H1 : m.H2).data(), 4 * C, readout_adj.data(), H_adj[t].data(), 4 * C);
+    }
+    reverse_layer(layers[1], g.types, g.receivers, g.outgoing_starts, g.outgoing_edges, g.radii, g.Y, Y_grad,
+                  g.vectors, m.A1, H_adj[1], H_adj[0], edge_adj);
+    // Initial species embeddings are independent of geometry.
+    std::vector<double> initial_adj(long(n) * C, 0.0);
+    reverse_layer(layers[0], g.types, g.receivers, g.outgoing_starts, g.outgoing_edges, g.radii, g.Y, Y_grad,
+                  g.vectors, m.A0, H_adj[0], initial_adj, edge_adj);
+}
+
+// Forces -dE/dr from position adjoints (3N) and edge-vector adjoints (3E); strain (in: all non-edge terms) gets
+// the edge terms and is symmetrised, as electrostatic_strain; virial [xx,yy,zz,xy,xz,yz] (eV, Polar/LAMMPS sign)
+// and, if compute_stress, ASE stress [xx,yy,zz,yz,xz,xy] (eV/A^3). As MACELSC::finalize_forces.
+template <class Graph>
+void backbone_forces(const Graph& g, const std::vector<double>& position_adj, const std::vector<double>& edge_adj,
+                     const std::array<double, 9>& cell, bool compute_stress, std::array<double, 9>& strain,
+                     std::array<double, 9>& electrostatic_strain, std::vector<double>& forces,
+                     std::array<double, 6>& virial, std::array<double, 6>& stress)
+{
+    const int n = g.n, count = g.count;
+    double volume = 0;
+    if (compute_stress) {
+        volume = std::abs(cell[0] * (cell[4] * cell[8] - cell[5] * cell[7]) - cell[1] * (cell[3] * cell[8] - cell[5] * cell[6])
+                          + cell[2] * (cell[3] * cell[7] - cell[4] * cell[6]));
+        require(finite_value(volume) and volume > 0, "cell", "stress requires a nonsingular cell");
+    }
+    forces.resize(long(n) * 3);
+    for (long k = 0; k < long(n) * 3; ++k) forces[k] = -position_adj[k];
+    for (int e = 0; e < count; ++e)
+        for (int d = 0; d < 3; ++d) {
+            const double f = -edge_adj[3 * e + d];
+            forces[3 * g.receivers[e] + d] += f;
+            forces[3 * g.senders[e] + d] -= f;
+            for (int a = 0; a < 3; ++a) strain[3 * a + d] += g.vectors[3 * e + a] * edge_adj[3 * e + d];
+        }
+    const auto unsymmetrized = strain;
+    const auto electrostatic_unsymmetrized = electrostatic_strain;
+    for (int a = 0; a < 3; ++a)
+        for (int b = 0; b < 3; ++b) {
+            strain[3 * a + b] = 0.5 * (unsymmetrized[3 * a + b] + unsymmetrized[3 * b + a]);
+            electrostatic_strain[3 * a + b] = 0.5 * (electrostatic_unsymmetrized[3 * a + b] + electrostatic_unsymmetrized[3 * b + a]);
+        }
+    constexpr int polar_order[6] = {0, 4, 8, 1, 2, 5};
+    constexpr int ase_order[6] = {0, 4, 8, 5, 2, 1};
+    stress = {};
+    for (int k = 0; k < 6; ++k) {
+        virial[k] = -strain[polar_order[k]];
+        if (compute_stress) stress[k] = strain[ase_order[k]] / volume;
+    }
+    for (double value : forces) require(finite_value(value), "forces", "nonfinite prediction");
+    for (double value : strain) require(finite_value(value), "strain_derivative", "nonfinite prediction");
+    for (double value : stress) require(finite_value(value), "stress", "nonfinite prediction");
+}
 } // namespace

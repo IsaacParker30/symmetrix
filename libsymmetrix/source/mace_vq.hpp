@@ -91,6 +91,24 @@ public:
     int cg_iterations = 0;
     bool has_energy_results = false;
 
+    // Energy and Hellmann-Feynman forces (dE/dR at fixed dp; the constraint does not depend on positions):
+    // electrostatics at fixed p, field and slab terms with the full charges p_q, hardness/drive heads through the
+    // backbone. Stress (ASE order, eV/A^3) for a nonsingular cell if compute_stress.
+    void compute_energy_forces(std::span<const int> node_types, std::span<const int> senders,
+                               std::span<const int> receivers, std::span<const double> edge_vectors,
+                               std::span<const double> positions, const std::array<double, 9>& cell,
+                               const std::array<bool, 3>& pbc, const std::string& pbc_handling,
+                               const std::array<double, 3>& external_field, bool compute_stress);
+    // Flattened forces (N x 3, eV/A). Strain derivatives dE/dstrain (row-major 3x3, symmetrised), virial
+    // [xx,yy,zz,xy,xz,yz] (eV), ASE stress [xx,yy,zz,yz,xz,xy] (eV/A^3).
+    std::vector<double> forces;
+    std::array<double, 9> strain_derivative = {}, electrostatic_strain_derivative = {};
+    std::array<double, 6> virial = {}, stress = {};
+    bool has_force_results = false, has_stress_results = false;
+    // Per-atom partition of the total energy (sums to energy): local + 1/2 p_i . dE_Coul/dp_i + field terms
+    // (slab part halved) + 1/2 dp_i F_i dp_i + chi_i . dp_i. Needs an energy evaluation.
+    std::vector<double> node_energies() const;
+
     // Electrostatics: direct sums by default; a hook (full derivatives, as for MACELSC) or the native CPU mesh.
     void set_electrostatics_hook(LSCElectrostaticsHook hook);
     bool has_electrostatics_hook() const;
@@ -109,6 +127,7 @@ private:
     void load(const std::string& filename);
     void clear_charge_results();
     void clear_energy_results();
+    void clear_force_results();
     // out = J v for the positions of the charge stage, context from electrostatics_context; slab adds the
     // mixed_periodic z dipole term.
     void coulomb_operator(std::span<const double> v, const std::array<double, 9>& cell,

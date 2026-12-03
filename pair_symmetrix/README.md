@@ -242,8 +242,10 @@ pair_coeff * * lsc-model.json H O
 compute mu all pair symmetrix/mace/lsc
 ```
 
-Use `units metal`, `newton on`, and a nonperiodic cluster or a fully periodic
-box. Direct mode uses one MPI process; mesh mode supports one or more. The CUDA style calls the native CUDA evaluator directly; do
+Use `units metal`, `newton on`, and a nonperiodic cluster, a fully periodic
+box or a slab (`boundary p p f`, one MPI process; MACE-SCF `mixed_periodic` z
+dipole correction, with the fixed z box length as the cell height). Direct mode
+uses one MPI process; mesh mode supports one or more. The CUDA style calls the native CUDA evaluator directly; do
 not add a Kokkos suffix. CPU neural evaluation is float64; GPU neural evaluation
 is FP32 or mixed, with double-precision electrostatics and physical reductions.
 The full LSC electrostatic energy is included. Global pressure/stress and per-atom
@@ -263,7 +265,7 @@ With the FFTW-enabled LSC mesh build, `pair_style symmetrix/mace/lsc mesh 0.7
 order 8` evaluates energy, analytic forces and global stress using the same
 native mesh solver and learned-source reverse pass as Python. The spacing is
 in Angstrom; the optional spline order defaults to 8. The cell must be periodic
-in all three directions. Per-atom energies, partial charges and total dipole
+in all three directions, or a single-rank slab (`boundary p p f`). Per-atom energies, partial charges and total dipole
 are supported as in direct mode. Direct remains the default and is used for
 nonperiodic clusters. Mesh mode supports distributed MPI; per-atom virials are
 not supported. See `pair_symmetrix_mace_lsc.rst` and `symmetrix/test/lsc/README.md` for

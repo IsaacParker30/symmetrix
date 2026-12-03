@@ -36,7 +36,9 @@ to change them. The model is loaded once per calculator.
 electrostatics when all PBC flags are false. Mesh spacing/order are validated
 starting settings, not a universal accuracy guarantee. `direct` also allows
 native reciprocal-space checks of periodic cells. Explicit `mesh` rejects
-clusters. Slabs/partial periodicity are unsupported. Clusters may have no cell;
+clusters. Slabs (`pbc=(True, True, False)`) use the 3D reciprocal sum over the
+full cell plus the MACE-SCF `mixed_periodic` z dipole correction; other partial
+periodicity is unsupported. Clusters may have no cell;
 requesting their stress raises `PropertyNotImplementedError`.
 
 ASE caches energy, forces and periodic stress from the same evaluation. Charges,

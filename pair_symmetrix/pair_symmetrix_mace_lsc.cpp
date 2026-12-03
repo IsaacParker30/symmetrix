@@ -183,11 +183,18 @@ template <bool CUDA> void PairSymmetrixMACELSC<CUDA>::init_style()
     error->all(FLERR, "pair_style symmetrix/mace/lsc requires newton pair on");
   if (!atom->tag_enable) error->all(FLERR, "pair_style symmetrix/mace/lsc requires atom IDs");
   const int periodic = domain->xperiodic + domain->yperiodic + domain->zperiodic;
-  if (periodic != 0 && periodic != 3)
+  // Slab: boundary p p f. The library evaluates the 3D reciprocal sum over the box plus the
+  // MACE-SCF mixed_periodic z dipole correction, so the fixed z box length is the slab cell height.
+  const bool slab = domain->xperiodic && domain->yperiodic && !domain->zperiodic;
+  if (periodic != 0 && periodic != 3 && !slab)
     error->all(FLERR,
-               "LSC supports nonperiodic clusters or boxes periodic in all three directions");
-  if (mesh_spacing > 0 && periodic != 3)
-    error->all(FLERR, "LSC mesh requires a box periodic in all three directions");
+               "LSC supports nonperiodic clusters, slabs (boundary p p f) or boxes periodic in all three directions");
+  if (slab && (domain->boundary[2][0] != 1 || domain->boundary[2][1] != 1))
+    error->all(FLERR, "LSC slabs require a fixed z boundary (boundary p p f): the z box length is the cell height");
+  if (slab && comm->nprocs != 1)
+    error->all(FLERR, "LSC slabs (boundary p p f) currently require one MPI process");
+  if (mesh_spacing > 0 && periodic != 3 && !slab)
+    error->all(FLERR, "LSC mesh requires a box periodic in all three directions or a slab (boundary p p f)");
   if constexpr (CUDA) {
     if (!gpu) error->all(FLERR, "LSC pair_coeff must be set before running");
     if (gpu->precision != (mixed ? "float32-mixed" : "float32"))
@@ -608,17 +615,27 @@ template <bool CUDA> void PairSymmetrixMACELSC<CUDA>::compute(int eflag, int vfl
       gradient = cpu->density_energy_gradient;
       formal = cpu->formal_charges;
     }
+    // The gradient holds the reverse field (external, plus the slab effective field Fz for
+    // boundary p p f); the partition uses external + Fz/2 so atoms sum to the total energy.
+    std::array<double, 3> reverse_field, partition_field;
+    if constexpr (CUDA) {
+      reverse_field = gpu->energy_reverse_field();
+      partition_field = gpu->energy_partition_field();
+    } else {
+      reverse_field = cpu->energy_reverse_field();
+      partition_field = cpu->energy_partition_field();
+    }
     constexpr int cartesian[3] = {3, 1, 2};
     for (int i = 0; i < n; ++i) {
       if (atom->q_flag) atom->q[i] = rho[size_t(i) * 4];
       double value = local[i];
       for (int m = 0; m < 4; ++m) {
         double g = gradient[size_t(i) * 4 + m];
-        if (m > 0) g -= field[m == 1 ? 1 : (m == 2 ? 2 : 0)];
+        if (m > 0) g -= reverse_field[m == 1 ? 1 : (m == 2 ? 2 : 0)];
         value += 0.5 * rho[size_t(i) * 4 + m] * g;
       }
       for (int d = 0; d < 3; ++d)
-        value += field[d] *
+        value += partition_field[d] *
             (formal[types[i]] * positions[size_t(i) * 3 + d] + rho[size_t(i) * 4 + cartesian[d]]);
       eatom[i] = value;
     }
@@ -626,7 +643,7 @@ template <bool CUDA> void PairSymmetrixMACELSC<CUDA>::compute(int eflag, int vfl
     if (eflag_atom)
       for (size_t e = 0; e < senders.size(); ++e) {
         double value = 0;
-        for (int d = 0; d < 3; ++d) value += 0.5 * flux[e] * field[d] * vectors[3 * e + d];
+        for (int d = 0; d < 3; ++d) value += 0.5 * flux[e] * partition_field[d] * vectors[3 * e + d];
         eatom[senders[e]] += value;
         eatom[receivers[e]] += value;
       }

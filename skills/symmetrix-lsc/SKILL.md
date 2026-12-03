@@ -35,9 +35,11 @@ Rusty paths, the ASE API and LAMMPS launch settings.
   user-provided complete model is sufficient; do not request repeated approval.
 - Validate the actual new checkpoint. Frozen stage-2 water fixtures are
   development regressions, not predictions for every future model.
-- Boundaries supported by the pair are finite clusters and fully periodic 3D
-  cells. Mesh requires full 3D periodicity. Slabs, compensating-jellium variants
-  and per-atom virials are unsupported. Preserve architecture validation;
+- Boundaries supported by the pair are finite clusters, fully periodic 3D
+  cells and single-rank slabs (pbc T T F / `boundary p p f`, with the MACE-SCF
+  `mixed_periodic` z dipole correction). Mesh requires 3D periodicity or a slab.
+  Other partial periodicity, compensating-jellium variants and per-atom virials
+  are unsupported. Preserve architecture validation;
   report unsupported models instead of silently changing them.
 - Use FP32 (`float32`) neural evaluation for new GPU runs unless the user
   explicitly specifies another mode. Enable `float32-mixed` only on explicit

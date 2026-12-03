@@ -52,7 +52,8 @@ This ASE path uses native CUDA, not a LAMMPS Kokkos pair. It selects the optimiz
 LSC path; do not add legacy diagnostic flags. CPU uses `device="cpu"` and
 `dtype="float64"`. Mixed GPU mode is `dtype="float32-mixed"`, only when
 explicitly requested. Fully open clusters use `electrostatics="direct"` and
-omit mesh options. Partial periodicity is unsupported. Field/charge/dipole and
+omit mesh options. Slabs (pbc T T F) include the MACE-SCF `mixed_periodic` z
+dipole correction; other partial periodicity is unsupported. Field/charge/dipole and
 periodic-image conventions must match the native reference.
 
 ## LSC LAMMPS API

@@ -82,8 +82,13 @@ forces = atoms.get_forces()
 
 CPU uses `device="cpu"` and `dtype="float64"`. CUDA defaults to `float32`.
 `electrostatics="auto"` uses mesh spacing 0.7 Å/order 8 for fully periodic
-cells and direct electrostatics for clusters. Explicit `"direct"` and `"mesh"`
-are available. Partially periodic boundaries are unsupported.
+cells and slabs, and direct electrostatics for clusters. Explicit `"direct"` and
+`"mesh"` are available. Slabs (`pbc=(True, True, False)`) follow MACE-SCF
+`mixed_periodic`: the 3D reciprocal sum over the full cell plus the z dipole
+correction `field_constant * M_z**2 / (2V)`; the cell's z length sets the
+vacuum. Slab xz/yz stress follows the MACE-SCF convention and depends on the x/y
+wrapping of atoms. Other partially periodic boundaries are unsupported. See
+`tools/lsc/DEV_CHANGES_IJP.md`.
 Energy, forces and periodic stress share one native evaluation; charges, dipole
 and total per-atom energies are available through ASE on request. Per-atom
 energies include electrostatics and sum to the total energy.

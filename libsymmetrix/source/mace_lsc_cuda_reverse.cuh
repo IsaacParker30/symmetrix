@@ -321,14 +321,15 @@ __global__ void reverse_force_edges(int N,int E,const double* vectors,const doub
 // output on-device; ordinary global-energy MD does not launch these kernels.
 __global__ void node_energy_partition(int N,const int* types,const float* formal,
     const double* positions,const double* local,const double* rho,const double* gradient,
-    double fx,double fy,double fz,double* energies)
+    double fx,double fy,double fz,double rx,double ry,double rz,double* energies)
 {
+    // f: partition field (external + Fz/2 for a slab); r: reverse field already in the gradient (external + Fz).
     const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=N)return;
-    const double field[3]={fx,fy,fz};constexpr int cartesian[3]={3,1,2};
+    const double field[3]={fx,fy,fz},reverse[3]={rx,ry,rz};constexpr int cartesian[3]={3,1,2};
     double value=local[i];
     for(int lm=0;lm<4;++lm){
         double g=gradient[size_t(i)*4+lm];
-        if(lm>0)g-=field[lm==1?1:(lm==2?2:0)];
+        if(lm>0)g-=reverse[lm==1?1:(lm==2?2:0)];
         value+=0.5*rho[size_t(i)*4+lm]*g;
     }
     for(int d=0;d<3;++d)value+=field[d]*(double(formal[types[i]])*positions[size_t(i)*3+d]

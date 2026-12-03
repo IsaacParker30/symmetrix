@@ -9,8 +9,12 @@ class MACELSC(Calculator):
 
     CPU arithmetic is float64; CUDA supports float32 and float32-mixed.
     ``electrostatics='auto'`` uses the native mesh for fully periodic cells and
-    direct real-space electrostatics for clusters. Partial periodicity is not
-    supported. Charges are model predictions, not adjustable input charges.
+    slabs and direct real-space electrostatics for clusters. A slab (pbc
+    ``(True, True, False)``) is evaluated as in MACE-SCF ``mixed_periodic``: the 3D
+    reciprocal sum over the full cell plus the z dipole correction
+    field_constant * M_z**2 / (2 V); the cell's z length sets the vacuum. Other
+    partial periodicity is not supported. Charges are model predictions, not
+    adjustable input charges.
 
     Energy/forces and periodic stress are evaluated together. Atomic energies,
     charges and dipole are read on request from that same evaluation. The
@@ -97,19 +101,23 @@ class MACELSC(Calculator):
         return False
 
     def _boundary(self, atoms):
-        count = int(np.count_nonzero(atoms.pbc))
-        if count not in (0, 3):
-            raise ValueError("MACELSC supports clusters or cells periodic in all three directions")
+        pbc = tuple(bool(p) for p in atoms.pbc)
+        count = sum(pbc)
+        # A slab (T, T, F) uses the reciprocal sum over its full cell, as a periodic cell.
+        periodic = count == 3 or pbc == (True, True, False)
+        if count != 0 and not periodic:
+            raise ValueError("MACELSC supports clusters, slabs with pbc (True, True, False) "
+                             "or cells periodic in all three directions")
         if not np.isfinite(atoms.positions).all() or not np.isfinite(atoms.cell.array).all():
             raise ValueError("positions and cell must be finite")
-        if count == 3 and not abs(np.linalg.det(atoms.cell.array)) > 0:
-            raise ValueError("A periodic MACELSC calculation requires a nonsingular cell")
+        if periodic and not abs(np.linalg.det(atoms.cell.array)) > 0:
+            raise ValueError("A periodic or slab MACELSC calculation requires a nonsingular cell")
         solver = self.electrostatics
         if solver == "auto":
-            solver = "mesh" if count == 3 else "direct"
-        if solver == "mesh" and count != 3:
-            raise ValueError("Mesh electrostatics requires three periodic directions")
-        return count == 3, solver
+            solver = "mesh" if periodic else "direct"
+        if solver == "mesh" and not periodic:
+            raise ValueError("Mesh electrostatics requires a periodic cell or a slab")
+        return periodic, solver
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
         unknown = set(properties) - set(self.implemented_properties)
@@ -119,7 +127,7 @@ class MACELSC(Calculator):
         a = self.atoms
         periodic, solver = self._boundary(a)
         if "stress" in properties and not periodic:
-            raise PropertyNotImplementedError("MACELSC stress is defined for fully periodic cells")
+            raise PropertyNotImplementedError("MACELSC stress is defined for periodic cells and slabs")
         field = self._field(a)
         if not self._evaluated or system_changes or field != self._last_field:
             self.results = {}

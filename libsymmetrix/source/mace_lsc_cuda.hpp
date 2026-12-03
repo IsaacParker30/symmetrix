@@ -165,6 +165,12 @@ public:
     // bridge copies electrostatics buffers; native device hooks do not.
     void set_electrostatics_host_hook(LSCElectrostaticsHook hook);
     double energy = 0, electrostatic_energy = 0, field_energy = 0;
+    // Slab (pbc T T F, mixed_periodic) dipole correction field_constant*M_z^2/(2V); zero otherwise.
+    double slab_energy = 0;
+    // Fields of the last energy evaluation: reverse = external + (0,0,Fz) (in density_energy_gradient),
+    // partition = external + (0,0,Fz/2) (per-atom energy split). Both equal the external field without a slab.
+    std::array<double,3> energy_reverse_field() const;
+    std::array<double,3> energy_partition_field() const;
     bool can_evaluate_energy() const { return parameters_on_device; }
     double compute_energy(std::span<const int> types,std::span<const int> senders,std::span<const int> receivers,
         std::span<const double> vectors,std::span<const double> positions,const std::array<double,9>& cell,

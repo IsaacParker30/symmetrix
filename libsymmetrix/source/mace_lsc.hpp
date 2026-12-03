@@ -134,6 +134,12 @@ public:
         const std::array<double, 9>& cell, const std::array<bool, 3>& pbc,
         const std::string& pbc_handling = "auto") const;
     double energy = 0.0, electrostatic_energy = 0.0, field_energy = 0.0;
+    // Slab (pbc T T F, mixed_periodic) dipole correction field_constant*M_z^2/(2V); zero otherwise.
+    double slab_energy = 0.0;
+    // Fields of the last energy evaluation: reverse = external + (0,0,Fz) (in density_energy_gradient),
+    // partition = external + (0,0,Fz/2) (per-atom energy split). Both equal the external field without a slab.
+    std::array<double, 3> energy_reverse_field() const;
+    std::array<double, 3> energy_partition_field() const;
     bool has_energy_results = false;
     void compute_energy_forces(std::span<const int> node_types,
                                std::span<const int> senders, std::span<const int> receivers,

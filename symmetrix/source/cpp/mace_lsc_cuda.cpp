@@ -137,6 +137,8 @@ void bind_mace_lsc_cuda(py::module_& m)
         .def_readonly("energy",&MACELSCCuda::energy)
         .def_readonly("electrostatic_energy",&MACELSCCuda::electrostatic_energy)
         .def_readonly("field_energy",&MACELSCCuda::field_energy)
+        .def_readonly("slab_energy",&MACELSCCuda::slab_energy,
+            "Slab (pbc T T F, mixed_periodic) z dipole correction included in energy (eV); zero otherwise.")
         .def("compute_energy",[](MACELSCCuda& self,const py::array& types,const py::array& edges,const py::array& vectors,
              const py::array& positions,const py::array& cell,const py::array& pbc,const std::string& mode,const std::array<double,3>& field){
             auto graph=lsc_binding::graph_input(types,edges,vectors);const auto box=box_input(cell,pbc);

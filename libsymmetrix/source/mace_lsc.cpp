@@ -1001,7 +1001,13 @@ struct MACELSC::Parameters {
     std::array<std::vector<double>,2> H_adj;
     std::array<double,9> energy_cell{};
     std::array<bool,3> energy_pbc{};
-    std::array<double,3> energy_field{};
+    // energy_field drives the reverse pass: external field plus, for slabs, the effective field
+    // (0,0,field_constant*M_z/V) of the quadratic slab correction. partition_field splits the energy
+    // into atoms (slab part halved, since the correction is quadratic in M_z).
+    std::array<double,3> energy_field{},partition_field{};
+    // Slab z-shear strain terms dE/dstrain[a][z], a = x, y, that convert the LSC polarisation branch
+    // (formal*r + flux*edge image vector) to graph_longrange's sum q_i r_i under strain; zero otherwise.
+    std::array<double,2> slab_shear{};
     std::string energy_mode;
     LSCElectrostaticsHook electrostatics_hook;
     LSCElectrostaticsResult hook_result;
@@ -1047,7 +1053,7 @@ void MACELSC::set_electrostatics_hook(LSCElectrostaticsHook hook)
     parameters->hook_result = {};
     parameters->reverse_stage=0;
     has_energy_results = has_force_results = has_stress_results = false;
-    energy = electrostatic_energy = field_energy = 0;
+    energy = electrostatic_energy = field_energy = slab_energy = 0;
     forces.clear(); edge_forces.clear(); position_forces.clear(); density_energy_gradient.clear();
     strain_derivative = {}; electrostatic_strain_derivative = {}; virial = {}; stress = {};
 }
@@ -1055,6 +1061,17 @@ void MACELSC::set_electrostatics_hook(LSCElectrostaticsHook hook)
 bool MACELSC::has_electrostatics_hook() const
 {
     return bool(parameters->electrostatics_hook);
+}
+
+std::array<double, 3> MACELSC::energy_reverse_field() const { return parameters->energy_field; }
+std::array<double, 3> MACELSC::energy_partition_field() const { return parameters->partition_field; }
+
+// A slab is periodic in x and y and open in z, as graph_longrange's mixed_periodic is_slab test.
+// Its reciprocal energy is the 3D sum over the full cell (plus, for mixed_periodic, the z dipole
+// correction added by the energy evaluation), so electrostatics see a fully periodic cell.
+static bool slab_pbc(const std::array<bool, 3>& pbc)
+{
+    return pbc[0] and pbc[1] and not pbc[2];
 }
 
 LSCElectrostaticsContext MACELSC::electrostatics_context(const std::array<double, 9>& cell,
@@ -1066,8 +1083,10 @@ LSCElectrostaticsContext MACELSC::electrostatics_context(const std::array<double
     const int periodic = std::count(pbc.begin(), pbc.end(), true);
     if (mode == "auto") mode = periodic == 0 ? "realspace" : "mixed_periodic";
     require(mode == "realspace" or mode == "pbc" or mode == "mixed_periodic", "pbc_handling", "supported modes: realspace, pbc, mixed_periodic, auto");
-    require(mode == "realspace" or periodic == 3, "pbc", "reciprocal energy requires three periodic directions");
-    LSCElectrostaticsContext result{cell, pbc, mode, {}};
+    require(mode == "realspace" or periodic == 3 or slab_pbc(pbc), "pbc",
+            "reciprocal energy requires three periodic directions or a slab (pbc T T F)");
+    const bool slab = mode != "realspace" and slab_pbc(pbc);
+    LSCElectrostaticsContext result{cell, slab ? std::array<bool, 3>{true, true, true} : pbc, mode, {}};
     const auto& p = *parameters->electrostatics;
     auto& out = result.parameters;
     out.field_constant = p.field_constant; out.kspace_cutoff = kspace_cutoff; out.sigma2 = p.sigma2;
@@ -1118,7 +1137,7 @@ void MACELSC::compute_energy(std::span<const int> node_types,std::span<const int
 double MACELSC::evaluate_energy(const std::array<double,9>& cell,const std::array<bool,3>& pbc,
     const std::string& pbc_handling,const std::array<double,3>& external_field)
 {
-    clear_force_results();has_energy_results=false;energy=electrostatic_energy=field_energy=0;
+    clear_force_results();has_energy_results=false;energy=electrostatic_energy=field_energy=slab_energy=0;
     require(has_charge_results,"stages","evaluate charge sources before energy");
     require(!parameters->charge_exchange.active(),"MPI","distributed electrostatic energy and reverse communication are not implemented yet");
     const auto node_types=graph_layout().owned_types();const auto& positions=parameters->positions;
@@ -1130,7 +1149,10 @@ double MACELSC::evaluate_energy(const std::array<double,9>& cell,const std::arra
     if (mode == "auto") mode = periodic == 0 ? "realspace" : "mixed_periodic";
     const bool real = mode == "realspace";
     require(real or mode == "pbc" or mode == "mixed_periodic", "pbc_handling", "supported modes: realspace, pbc, mixed_periodic, auto");
-    require(real or periodic == 3, "pbc", "reciprocal energy currently requires three periodic directions; slab and molecule-in-box corrections are not implemented");
+    require(real or periodic == 3 or slab_pbc(pbc), "pbc", "reciprocal energy requires three periodic directions or a slab (pbc T T F); molecule-in-box corrections are not implemented");
+    // graph_longrange mixed_periodic: 3D k-space energy + slab_dipole_correction_energy for pbc T T F.
+    // Mode "pbc" on a slab is the plain 3D sum, as in graph_longrange.
+    const bool slab_correction = mode == "mixed_periodic" and slab_pbc(pbc);
     ReciprocalCell reciprocal;
     if (not real) reciprocal = reciprocal_cell(cell, kspace_cutoff);
 
@@ -1147,8 +1169,29 @@ double MACELSC::evaluate_energy(const std::array<double,9>& cell,const std::arra
                                : reciprocal_energy(p, reciprocal, kspace_cutoff, positions, density_coefficients, include_self_interaction);
     }
     field_energy = std::inner_product(dipole.begin(), dipole.end(), external_field.begin(), 0.0);
-    energy = local_energy + electrostatic_energy + field_energy;
-    parameters->energy_cell=cell;parameters->energy_pbc=pbc;parameters->energy_field=external_field;parameters->energy_mode=mode;
+    // graph_longrange slab_dipole_correction_energy: (FIELD_CONSTANT/4pi)*2pi*M_z^2/V = field_constant*M_z^2/(2V).
+    // dipole[2] is M_z (formal charges at positions + transfer fluxes along edges + local dipoles).
+    // Its gradient is that of a constant field Fz = field_constant*M_z/V, so the reverse pass reuses
+    // the external-field terms with field + (0,0,Fz).
+    std::array<double,3> reverse_field = external_field, partition_field = external_field;
+    std::array<double,2> slab_shear{};
+    if (slab_correction) {
+        const double slab_field = p.field_constant * dipole[2] / reciprocal.volume;
+        slab_energy = 0.5 * slab_field * dipole[2];
+        reverse_field[2] += slab_field;
+        partition_field[2] += 0.5 * slab_field;
+        // Energy and forces are the same for both M_z forms (no z images), but the x/y-z shear strain
+        // of the field terms gives Fz*(formal*r + flux*v)_a, while graph_longrange's
+        // _get_total_dipole_z (sum q_i z_i at displaced positions) gives Fz*sum q_i r_ia. Match it.
+        for (int a = 0; a < 2; ++a) {
+            double moment = 0;
+            for (size_t i = 0; i < node_types.size(); ++i) moment += density_coefficients[4*i] * positions[3*i+a];
+            slab_shear[a] = slab_field * (moment - formal_charge_dipole[a] - transfer_dipole[a]);
+        }
+    }
+    energy = local_energy + electrostatic_energy + field_energy + slab_energy;
+    parameters->energy_cell=cell;parameters->energy_pbc=pbc;parameters->energy_field=reverse_field;parameters->energy_mode=mode;
+    parameters->partition_field=partition_field;parameters->slab_shear=slab_shear;
     has_energy_results = true;    return energy;
 }
 
@@ -1272,6 +1315,10 @@ void MACELSC::finalize_forces(bool compute_stress)
             forces[3*senders[e]+d] -= f;
             for (int a = 0; a < 3; ++a) strain_derivative[3*a+d] += edge_vectors[3*e+a] * edge_adj[3*e+d];
         }
+    // Slab correction field_constant*M_z^2/(2V): the effective field above gives the M_z strain
+    // dependence; the explicit 1/V adds dE/dstrain_aa = -slab_energy.
+    for (int a = 0; a < 3; ++a) strain_derivative[4*a] -= slab_energy;
+    for (int a = 0; a < 2; ++a) strain_derivative[3*a+2] += parameters->slab_shear[a];
     // MACE differentiates a symmetric displacement. ASE stress is +dE/dstrain/V;
     // Polar/LAMMPS virial has the opposite sign and a different Voigt ordering.
     const auto unsymmetrized = strain_derivative;
@@ -1302,13 +1349,16 @@ std::vector<double> MACELSC::node_energies() const
     const auto types=graph.owned_types();
     const auto& senders=parameters->serial_senders;const auto& receivers=graph.receivers();
     const auto& vectors=graph.edge_vectors();const auto& positions=parameters->positions;
-    const auto& field=parameters->energy_field;
+    // The partition is linear in the field: the slab part uses Fz/2 so atoms sum to field.M + slab_energy.
+    // density_energy_gradient holds the reverse field (external + Fz), removed here before adding the partition field.
+    const auto& reverse_field=parameters->energy_field;
+    const auto& field=parameters->partition_field;
     auto out=local_node_energies;
     constexpr int cartesian[3]={3,1,2};
     for(size_t i=0;i<types.size();++i){
         for(int m=0;m<4;++m){
             double gradient=density_energy_gradient[4*i+m];
-            if(m>0)gradient-=field[m==1?1:(m==2?2:0)];
+            if(m>0)gradient-=reverse_field[m==1?1:(m==2?2:0)];
             out[i]+=.5*density_coefficients[4*i+m]*gradient;
         }
         for(int d=0;d<3;++d)
@@ -1357,7 +1407,7 @@ void MACELSC::clear_charge_results()
     has_force_results = has_stress_results = false;
     forces.clear(); edge_forces.clear(); position_forces.clear(); density_energy_gradient.clear();
     strain_derivative = {}; electrostatic_strain_derivative = {}; virial = {}; stress = {};
-    energy = electrostatic_energy = field_energy = 0.0;
+    energy = electrostatic_energy = field_energy = slab_energy = 0.0;
 }
 
 void MACELSC::prepare_graph(const LSCGraph& input)
@@ -1882,8 +1932,9 @@ void MACELSC::begin_distributed_reverse(std::span<const double> pg,const std::ar
     LSCReverseExchange::check(parameters->charge_exchange.potentials_ready(),"complete potential exchange first");
     LSCReverseExchange::check(pg.size()==size_t(N)*3,"expected owned position gradient[N_owned,3]");
     LSCChargeExchange::finite(pg);LSCChargeExchange::finite(es);LSCChargeExchange::finite(cell);LSCChargeExchange::finite(field);LSCChargeExchange::finite({&el,1});
-    clear_force_results();parameters->energy_cell=cell;parameters->energy_field=field;
-    electrostatic_energy=el;field_energy=0;for(int d=0;d<3;++d)field_energy+=field[d]*dipole[d];
+    // Distributed runs are fully periodic (the pair style rejects slabs on several ranks), so no slab term.
+    clear_force_results();parameters->energy_cell=cell;parameters->energy_field=parameters->partition_field=field;parameters->slab_shear={};
+    slab_energy=0;electrostatic_energy=el;field_energy=0;for(int d=0;d<3;++d)field_energy+=field[d]*dipole[d];
     energy=local_energy+el+field_energy;has_energy_results=true;
     strain_derivative=electrostatic_strain_derivative=es;
     parameters->position_adj.assign(pg.begin(),pg.end());parameters->edge_adj.assign(size_t(E)*3,0);

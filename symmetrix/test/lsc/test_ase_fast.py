@@ -120,6 +120,44 @@ def test_external_field_invalidation(calc):
     assert abs(a.get_potential_energies().sum() - e2) / len(a) < 1e-8
 
 
+def slab_atoms(vacuum=12.0):
+    """The bulk snapshot opened in z with vacuum: pbc T T F, as MACE-SCF slab training frames."""
+    a = load_atoms("bulk")
+    a.pbc = [True, True, False]
+    cell = a.cell.array.copy()
+    cell[2] *= 1 + vacuum / np.linalg.norm(cell[2])
+    a.set_cell(cell, scale_atoms=False)
+    return a
+
+
+@pytest.mark.parametrize("solver", ["direct", "mesh"])
+def test_slab_matches_native(backend, solver, lsc_checkpoint):
+    """pbc T T F against live MACE-SCF mixed_periodic (3D k-space + z dipole correction)."""
+    from .reference import evaluate, make_calculator
+
+    a = slab_atoms()
+    expected = evaluate(a, make_calculator(lsc_checkpoint, "mixed_periodic"), include_stress=True)
+    calc = MACELSC(MODEL, electrostatics=solver, **options(backend))
+    assert_prediction(a, calc, expected)
+    np.testing.assert_allclose(a.get_stress(), expected["stress"], atol=5e-7, rtol=1e-4)
+    mz, volume = a.get_dipole_moment()[2], a.get_volume()
+    field_constant = 4 * np.pi * 14.399645
+    assert calc.evaluator.slab_energy == pytest.approx(field_constant * mz ** 2 / (2 * volume), rel=1e-6)
+    assert calc.evaluator.slab_energy > 1e-4
+
+
+def test_slab_correction_only_in_mixed_periodic(backend):
+    """Mode pbc on a slab is the plain 3D sum; mixed_periodic adds field_constant*M_z^2/(2V)."""
+    a = slab_atoms()
+    calc = MACELSC(MODEL, electrostatics="direct", **options(backend))
+    a.calc = calc
+    mixed = a.get_potential_energy()
+    slab = calc.evaluator.slab_energy
+    relabelled = a.copy(); relabelled.pbc = True; relabelled.calc = calc
+    assert relabelled.get_potential_energy() == pytest.approx(mixed - slab, abs=1e-6 * len(a))
+    assert calc.evaluator.slab_energy == 0
+
+
 def test_solver_and_pbc_switching(calc):
     a = load_atoms("bulk"); a.calc = calc; calc.reset()
     e0 = a.get_potential_energy()
@@ -166,14 +204,15 @@ def test_short_ase_md(calc, case):
 
 
 def test_input_failures(calc):
-    a = load_atoms("bulk"); a.pbc = [True, True, False]
-    with pytest.raises(ValueError, match="all three"):
-        calc.calculate(a)
+    for pbc in ([True, False, False], [False, True, True], [True, False, True]):
+        a = load_atoms("bulk"); a.pbc = pbc
+        with pytest.raises(ValueError, match="slabs with pbc"):
+            calc.calculate(a)
     a.pbc = True; a.cell[2] = a.cell[1]
     with pytest.raises(ValueError, match="nonsingular"):
         calc.calculate(a)
     a = load_atoms("dimer")
-    with pytest.raises(PropertyNotImplementedError, match="fully periodic"):
+    with pytest.raises(PropertyNotImplementedError, match="periodic cells and slabs"):
         calc.calculate(a, ["stress"])
     a.numbers[0] = 2
     with pytest.raises(ValueError, match="not in the model"):

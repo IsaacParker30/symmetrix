@@ -181,6 +181,8 @@ void bind_mace_lsc(py::module_& m)
         .def_readonly("energy", &MACELSC::energy)
         .def_readonly("electrostatic_energy", &MACELSC::electrostatic_energy)
         .def_readonly("field_energy", &MACELSC::field_energy)
+        .def_readonly("slab_energy", &MACELSC::slab_energy,
+            "Slab (pbc T T F, mixed_periodic) z dipole correction included in energy (eV); zero otherwise.")
         .def_readonly("has_energy_results", &MACELSC::has_energy_results)
         .def_readonly("initial_features", &MACELSC::initial_features)
         .def_readonly("A0", &MACELSC::A0)
@@ -253,6 +255,6 @@ void bind_mace_lsc(py::module_& m)
         }, py::arg("node_types"), py::arg("edge_index"), py::arg("edge_vectors"),
         py::arg("positions"), py::arg("cell"), py::arg("pbc"), py::arg("pbc_handling") = "",
         py::arg("external_field") = std::array<double, 3>{0, 0, 0}, py::arg("compute_stress") = false,
-        "Compute native energy and analytic forces; optionally ASE-order stress for a nonsingular cell. Return energy (eV); flat forces are eV/Angstrom. Supports finite realspace and fully periodic pbc/mixed_periodic/auto.")
+        "Compute native energy and analytic forces; optionally ASE-order stress for a nonsingular cell. Return energy (eV); flat forces are eV/Angstrom. Supports finite realspace, fully periodic pbc/mixed_periodic/auto and slabs (pbc T T F; mixed_periodic/auto add the z dipole correction, pbc does not).")
         .def_property_readonly("can_evaluate", &MACELSC::can_evaluate);
 }

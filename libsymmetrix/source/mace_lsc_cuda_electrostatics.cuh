@@ -97,6 +97,13 @@ __global__ void electrostatic_self(int N,int K,ElectrostaticParameters p,const d
     double value=0;if(not p.include_self)for(int m=0;m<4;++m)value-=0.5*density[size_t(i)*4+m]*density[size_t(i)*4+m]*p.self_recip[m];
     terms[size_t(K)+i]=value;
 }
+// Slab z-shear: per-atom q_i*x_i (terms[0,N)) and q_i*y_i (terms[N,2N)), q_i the density monopole.
+__global__ void charge_position_moment(int N,const double* rho,const double* xyz,double* terms)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=N)return;
+    const double q=rho[size_t(i)*4];
+    terms[i]=q*xyz[size_t(i)*3];terms[size_t(N)+i]=q*xyz[size_t(i)*3+1];
+}
 __global__ void electrostatic_total(const double* local,const double* electrostatic,const double* dipole,
                                      double x,double y,double z,double* components)
 {

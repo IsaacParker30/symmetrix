@@ -24,7 +24,7 @@ Syntax
 * ``direct`` selects the complete-system reference evaluator (one MPI process).
 * ``mesh spacing`` selects CPU or GPU mesh electrostatics with a target
   grid spacing in Angstrom and analytic forces and global stress. Requires
-  periodicity in all three directions. CPU mesh requires the FFTW-enabled
+  periodicity in all three directions, or a single-rank slab (``boundary p p f``). CPU mesh requires the FFTW-enabled
   mesh build; GPU mesh uses cuFFT in the CUDA build.
 * ``order P`` selects the B-spline order (default 8, supported range 4-10).
 * ``float32-mixed`` selects Polar-style mixed neural GEMMs on CUDA; the default
@@ -67,9 +67,14 @@ Restrictions
 
 The style requires three dimensions, ``units metal``, atom IDs and
 ``newton pair on``. Direct mode requires one MPI process and supports nonperiodic
-clusters or boxes periodic in all three directions. Mesh mode supports one or
-more MPI processes and requires periodicity in all three directions. It does not
-support slabs, per-atom virials or binary restart storage of the model. Supply
+clusters, slabs or boxes periodic in all three directions. Mesh mode supports one or
+more MPI processes and requires periodicity in all three directions, except for
+slabs, which run on one MPI process. A slab uses ``boundary p p f`` (fixed, not
+shrink-wrapped, z): as MACE-SCF ``mixed_periodic`` it adds the z dipole correction
+``field_constant * M_z^2 / (2V)`` to the 3D reciprocal sum over the box, so the z
+box length sets the vacuum. Slab xz/yz stress follows the MACE-SCF convention and
+depends on the x/y wrapping of atoms; do not couple a barostat to those components.
+The style does not support per-atom virials or binary restart storage of the model. Supply
 ``pair_style`` and ``pair_coeff`` again after reading a restart.
 
 The mesh solver follows Polar's B-spline assignment, dipole Hessian gathering

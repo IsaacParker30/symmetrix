@@ -76,7 +76,12 @@ struct MACELSCCuda::DeviceData {
     int energy_k_count=0;
     std::string energy_mode;
     std::array<double,9> energy_cell{};
-    std::array<double,3> energy_field{};
+    // energy_field drives the reverse pass: external field plus, for slabs, the effective field
+    // (0,0,field_constant*M_z/V) of the quadratic slab correction. partition_field splits the energy
+    // into atoms (slab part halved).
+    std::array<double,3> energy_field{},partition_field{};
+    // Slab z-shear strain terms dE/dstrain[a][z], a = x, y (graph_longrange sum q_i r_i convention); zero otherwise.
+    std::array<double,2> slab_shear{};
     size_t sgemm_count=0,tensor_core_gemm_count=0;
     std::map<std::string,int> matrix_shifts;
     std::map<std::string,std::vector<size_t>> local_layouts;
@@ -703,7 +708,7 @@ void MACELSCCuda::clear_charge_results()
 {
     device->reverse_exchange.reset();
     device->charge_exchange.reset();device->charge_legacy=false;
-    clear_force_results();has_energy_results=false;energy=electrostatic_energy=field_energy=0;
+    clear_force_results();has_energy_results=false;energy=electrostatic_energy=field_energy=slab_energy=0;
     has_charge_results=false;dipole={};formal_charge_dipole={};transfer_dipole={};atomic_dipole_sum={};
     source_sgemm_calls=0;source_tensor_core_gemm_calls=0;device->charge_metadata.clear();
 }
@@ -878,7 +883,7 @@ void MACELSCCuda::set_electrostatics_hook(LSCCudaElectrostaticsHook hook)
     check(cudaStreamSynchronize(device->stream), "finish previous electrostatics backend");
     device->electrostatics_hook = std::move(hook);
     device->energy_uses_hook = false;
-    has_energy_results = false; energy = electrostatic_energy = field_energy = 0;
+    has_energy_results = false; energy = electrostatic_energy = field_energy = slab_energy = 0;
     clear_force_results();
 }
 
@@ -923,16 +928,22 @@ double MACELSCCuda::evaluate_energy(const std::array<double,9>& cell,const std::
     const std::string& requested_mode,const std::array<double,3>& field)
 {
     if(device->charge_exchange.active())throw std::runtime_error("MACELSCCuda: distributed electrostatic energy and reverse communication are not implemented yet");
-    device->active();clear_force_results();has_energy_results=false;energy=electrostatic_energy=field_energy=0;
+    device->active();clear_force_results();has_energy_results=false;energy=electrostatic_energy=field_energy=slab_energy=0;
     if(not has_charge_results)throw std::runtime_error("MACELSCCuda: evaluate charge sources first");
     for(double x:cell)if(not lsc_cuda::energy_finite(x))throw std::invalid_argument("MACELSCCuda: cell must be finite");
     for(double x:field)if(not lsc_cuda::energy_finite(x))throw std::invalid_argument("MACELSCCuda: external_field must be finite");
     const int periodic=std::count(pbc.begin(),pbc.end(),true);
+    // Slab: periodic in x and y, open in z (graph_longrange mixed_periodic is_slab). The reciprocal
+    // part is the 3D sum over the full cell; mixed_periodic adds the z dipole correction below.
+    const bool slab_cell=pbc[0] and pbc[1] and not pbc[2];
     std::string mode=requested_mode.empty()?"auto":requested_mode;
     if(mode=="auto")mode=periodic==0?"realspace":"mixed_periodic";
     if(mode!="realspace" and mode!="pbc" and mode!="mixed_periodic")
         throw std::invalid_argument("MACELSCCuda: supported modes: realspace, pbc, mixed_periodic, auto");
-    if(mode!="realspace" and periodic!=3)throw std::invalid_argument("MACELSCCuda: reciprocal energy requires three periodic directions");
+    if(mode!="realspace" and periodic!=3 and not slab_cell)
+        throw std::invalid_argument("MACELSCCuda: reciprocal energy requires three periodic directions or a slab (pbc T T F)");
+    const bool slab_correction=mode=="mixed_periodic" and slab_cell;
+    const std::array<bool,3> energy_pbc=mode!="realspace" and slab_cell?std::array<bool,3>{true,true,true}:pbc;
     const int N=num_nodes;const size_t nn=N;const auto stream=device->stream;
     auto total=device->buffer<double>("electrostatic_total",1);
     const auto positions=device->working<double>("positions"),density=device->working<double>("density_coefficients");
@@ -942,7 +953,7 @@ double MACELSCCuda::evaluate_energy(const std::array<double,9>& cell,const std::
         device->energy_volume=lsc_cuda::cell_volume(cell);
         if(mode!="realspace" and (not lsc_cuda::energy_finite(device->energy_volume) or device->energy_volume<=0))
             throw std::invalid_argument("MACELSCCuda: reciprocal energy requires a nonsingular cell");
-        LSCElectrostaticsContext context{cell,pbc,mode,{}};
+        LSCElectrostaticsContext context{cell,energy_pbc,mode,{}};
         auto& p=context.parameters;const auto& ep=device->electrostatic;
         p.field_constant=ep.field_constant;p.kspace_cutoff=device->electrostatic_cutoff;p.sigma2=ep.sigma2;
         std::copy_n(ep.a,2,p.a.begin());std::copy_n(ep.self_recip,4,p.reciprocal_self.begin());
@@ -983,11 +994,39 @@ double MACELSCCuda::evaluate_energy(const std::array<double,9>& cell,const std::
     check(cudaGetLastError(),"assemble full LSC energy");
     std::array<double,4> values{};
     check(cudaMemcpyAsync(values.data(),components,4*sizeof(double),cudaMemcpyDeviceToHost,stream),"read energy components");
+    // Slab z-shear needs sum_i q_i x_i and sum_i q_i y_i (graph_longrange's sum q_i z_i under strain).
+    std::array<double,2> moment{};
+    if(slab_correction and N){
+        auto terms=device->buffer<double>("slab_moment_terms",2*nn);auto sums=device->buffer<double>("slab_moment",2);
+        lsc_cuda::charge_position_moment<<<(nn+255)/256,256,0,stream>>>(N,density,positions,terms);
+        check(cudaGetLastError(),"launch slab charge moment");
+        size_t bytes=0;check(cub::DeviceReduce::Sum(nullptr,bytes,terms,sums,N,stream),"size slab moment reduction");
+        auto temp=device->buffer<char>("slab_moment_temp",bytes);
+        for(int a=0;a<2;++a)check(cub::DeviceReduce::Sum(temp,bytes,terms+size_t(a)*nn,sums+a,N,stream),"reduce slab charge moment");
+        check(cudaMemcpyAsync(moment.data(),sums,2*sizeof(double),cudaMemcpyDeviceToHost,stream),"read slab charge moment");
+    }
     check(cudaStreamSynchronize(stream),"complete electrostatic energy");
     for(double x:values)if(not lsc_cuda::energy_finite(x))throw std::invalid_argument("MACELSCCuda: nonfinite energy prediction");
     electrostatic_energy=values[1];field_energy=values[2];energy=values[3];
+    // graph_longrange slab_dipole_correction_energy: (FIELD_CONSTANT/4pi)*2pi*M_z^2/V = field_constant*M_z^2/(2V).
+    // dipole[2] is M_z (formal charges at positions + transfer fluxes along edges + local dipoles).
+    // Its gradient is that of a constant field Fz = field_constant*M_z/V, so the reverse pass reuses
+    // the external-field kernels with field + (0,0,Fz).
+    std::array<double,3> reverse_field=field,partition_field=field;
+    std::array<double,2> slab_shear{};
+    if(slab_correction){
+        const double slab_field=device->electrostatic.field_constant*dipole[2]/device->energy_volume;
+        slab_energy=0.5*slab_field*dipole[2];
+        reverse_field[2]+=slab_field;partition_field[2]+=0.5*slab_field;
+        energy+=slab_energy;
+        // The field kernels' x/y-z shear strain is Fz*(formal*r + flux*v)_a; graph_longrange's is Fz*sum q_i r_ia.
+        for(int a=0;a<2;++a)slab_shear[a]=slab_field*(moment[a]-formal_charge_dipole[a]-transfer_dipole[a]);
+        if(not lsc_cuda::energy_finite(energy) or not lsc_cuda::energy_finite(slab_shear[0]) or not lsc_cuda::energy_finite(slab_shear[1]))
+            throw std::invalid_argument("MACELSCCuda: nonfinite slab correction");
+    }
     device->energy_uses_hook=hooked;
-    device->energy_mode=mode;device->energy_k_count=K;device->energy_cell=cell;device->energy_field=field;
+    device->energy_mode=mode;device->energy_k_count=K;device->energy_cell=cell;
+    device->energy_field=reverse_field;device->partition_field=partition_field;device->slab_shear=slab_shear;
     has_energy_results=true;return energy;
 }
 
@@ -1173,7 +1212,12 @@ void MACELSCCuda::finalize_forces(bool compute_stress)
     check(cudaStreamSynchronize(stream),"complete analytic GPU derivatives");
     if(status)throw std::invalid_argument("MACELSCCuda: nonfinite force prediction");
     for(double x:raw)if(not lsc_cuda::energy_finite(x))throw std::invalid_argument("MACELSCCuda: nonfinite strain derivative");
+    // Slab x/y-z shear in graph_longrange's sum q_i r_i convention, added before symmetrisation as on the CPU.
+    for(int a=0;a<2;++a)raw[3*a+2]+=device->slab_shear[a];
     for(int a=0;a<3;++a)for(int b=0;b<3;++b)strain_derivative[3*a+b]=0.5*(raw[3*a+b]+raw[3*b+a]);
+    // Slab correction field_constant*M_z^2/(2V): the effective field gives the M_z strain dependence;
+    // the explicit 1/V adds dE/dstrain_aa = -slab_energy.
+    for(int a=0;a<3;++a)strain_derivative[4*a]-=slab_energy;
     constexpr int ase[6]={0,4,8,5,2,1},polar[6]={0,4,8,1,2,5};
     for(int k=0;k<6;++k){virial[k]=-strain_derivative[polar[k]];if(compute_stress)stress[k]=strain_derivative[ase[k]]/volume;}
     auto& info=device->force_metadata;
@@ -1202,6 +1246,9 @@ const double* MACELSCCuda::partial_charges_device() const
         throw std::runtime_error("MACELSCCuda: evaluate device-graph charges first");
     return device->working<double>("partial_charges");
 }
+std::array<double,3> MACELSCCuda::energy_reverse_field() const { return device->energy_field; }
+std::array<double,3> MACELSCCuda::energy_partition_field() const { return device->partition_field; }
+
 const double* MACELSCCuda::node_energies_device()
 {
     forces_device();
@@ -1212,12 +1259,13 @@ const double* MACELSCCuda::partition_node_energies()
     device->active();
     if(!has_force_results)throw std::runtime_error("MACELSCCuda: evaluate forces before partitioning total energy");
     auto out=device->buffer<double>("node_energy_partition",num_nodes);
-    const auto field=device->energy_field;const auto stream=device->stream;
+    // The partition is linear in the field: the slab part uses Fz/2 so atoms sum to field.M + slab_energy.
+    const auto field=device->partition_field,reverse=device->energy_field;const auto stream=device->stream;
     if(num_nodes)lsc_cuda::node_energy_partition<<<(num_nodes+255LL)/256,256,0,stream>>>(num_nodes,
         device->working<int>("node_types"),device->parameter<float>("formal_charges"),
         device->working<double>("positions"),device->working<double>("local_node_energies"),
         device->working<double>("density_coefficients"),device->working<double>("density_energy_gradient"),
-        field[0],field[1],field[2],out);
+        field[0],field[1],field[2],reverse[0],reverse[1],reverse[2],out);
     if(num_edges && (field[0]!=0 || field[1]!=0 || field[2]!=0))
         lsc_cuda::edge_energy_partition<<<(num_edges+255LL)/256,256,0,stream>>>(num_edges,
             device->working<int>("senders"),device->working<int>("receivers"),device->working<double>("edge_fluxes"),
@@ -1638,7 +1686,8 @@ void MACELSCCuda::begin_distributed_reverse(std::span<const double> pg,const std
     LSCReverseExchange::check(device->charge_exchange.potentials_ready(),"complete potential exchange first");
     LSCReverseExchange::check(pg.size()==nn*3,"expected owned position gradient[N_owned,3]");
     LSCChargeExchange::finite(pg);LSCChargeExchange::finite(es);LSCChargeExchange::finite(cell);LSCChargeExchange::finite(field);LSCChargeExchange::finite({&el,1});
-    clear_force_results();device->mpi_electrostatic_strain=es;device->energy_cell=cell;device->energy_field=field;
+    // Distributed runs are fully periodic (the pair style rejects slabs on several ranks), so no slab term.
+    clear_force_results();device->mpi_electrostatic_strain=es;device->energy_cell=cell;device->energy_field=device->partition_field=field;device->slab_shear={};slab_energy=0;
     device->energy_volume=std::abs(cell[0]*(cell[4]*cell[8]-cell[5]*cell[7])-cell[1]*(cell[3]*cell[8]-cell[5]*cell[6])+cell[2]*(cell[3]*cell[7]-cell[4]*cell[6]));
     electrostatic_energy=el;field_energy=0;for(int d=0;d<3;++d)field_energy+=field[d]*dipole[d];energy=local_energy+el+field_energy;has_energy_results=true;
     LSCSlotAdjacency adj(g);auto upload=[&](const char* name,const std::vector<int>& v){auto p=device->buffer<int>(name,v.size());if(!v.empty())check(cudaMemcpyAsync(p,v.data(),v.size()*sizeof(int),cudaMemcpyHostToDevice,stream),"upload reverse slot adjacency");};
@@ -1730,7 +1779,9 @@ void MACELSCCuda::complete_force_exchange()
 
 LSCElectrostaticsContext MACELSCCuda::electrostatics_context(const std::array<double,9>& cell,const std::array<bool,3>& pbc,const std::string& mode) const
 {
-    device->active();LSCElectrostaticsContext context{cell,pbc,mode=="auto"?"mixed_periodic":mode,{}};
+    // A slab (pbc T T F) uses the 3D reciprocal sum over the full cell, as in evaluate_energy.
+    const bool slab_cell=pbc[0] and pbc[1] and not pbc[2] and mode!="realspace";
+    device->active();LSCElectrostaticsContext context{cell,slab_cell?std::array<bool,3>{true,true,true}:pbc,mode=="auto"?"mixed_periodic":mode,{}};
     auto& p=context.parameters;const auto& ep=device->electrostatic;
     p.field_constant=ep.field_constant;p.kspace_cutoff=device->electrostatic_cutoff;p.sigma2=ep.sigma2;
     std::copy_n(ep.a,2,p.a.begin());std::copy_n(ep.self_recip,4,p.reciprocal_self.begin());

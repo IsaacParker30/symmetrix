@@ -86,7 +86,9 @@ conserved learned transfers. Optional `field Ex Ey Ez` retains the native
 Electrostatics is included: do not add another Coulomb pair or `kspace_style`.
 This pair adds no separate D3/D4 term; establish the intended complete potential
 from the checkpoint's training provenance. Global stress and per-atom energies
-are supported; per-atom stress and partially periodic slabs are not. Reissue
+are supported; per-atom stress is not. Slabs (`boundary p p f`, one MPI process)
+include the MACE-SCF `mixed_periodic` z dipole correction; other partial
+periodicity is unsupported. Reissue
 `pair_style` and `pair_coeff` after `read_restart`. Full details are in the
 [LSC pair reference](../../pair_symmetrix/pair_symmetrix_mace_lsc.rst).
 

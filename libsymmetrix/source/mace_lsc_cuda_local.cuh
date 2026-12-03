@@ -3,6 +3,8 @@
 #include "mace_lsc_cuda_tables.hpp"
 
 namespace lsc_cuda {
+// Internal linkage: the kernels are included by more than one CUDA translation unit.
+namespace {
 constexpr int local_channels=128;
 // Polar's GPU feature layout: [l][node][m][channel].
 __host__ __device__ inline size_t local_row(int lm,int node,int nodes)
@@ -109,4 +111,5 @@ __global__ void local_energies(int N,const int* types,const double* atomic,
     const int node=blockIdx.x*blockDim.x+threadIdx.x;
     if(node<N)energies[node]=atomic[types[node]]+double(layer_energies[node])+double(layer_energies[N+node]);
 }
+} // namespace
 } // namespace lsc_cuda

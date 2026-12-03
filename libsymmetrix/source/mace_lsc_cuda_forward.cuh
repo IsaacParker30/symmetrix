@@ -1,6 +1,8 @@
 #pragma once
 #include "mace_lsc_cuda_local.cuh"
 namespace lsc_cuda {
+// Internal linkage: the kernels are included by more than one CUDA translation unit.
+namespace {
 // Owned calculations retain their existing layout. This separate halo includes
 // every LAMMPS slot, with zero/unready rows for ghosts owned by other ranks.
 __global__ void publish_forward_halo(int owned,int all,int C,const int* owners,
@@ -27,4 +29,5 @@ __global__ void unpack_forward_halo(int count,int first,int all,int C,
     const int node=first+k/(4*C),lm=(k%(4*C))/C,u=k%C;
     halo[local_row(lm,node,all)*C+u]=float(values[k]);
 }
+} // namespace
 } // namespace lsc_cuda

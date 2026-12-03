@@ -3,6 +3,8 @@
 #include <cuda_fp16.h>
 
 namespace lsc_cuda {
+// Internal linkage: the kernels are included by more than one CUDA translation unit.
+namespace {
 // Same integral-normalized real harmonics and ordering as MACE Polar CUDA.
 __host__ __device__ inline void spherical_harmonics(float x, float y, float z, float* Y, float* Y_grad) {
     const float r_inv = 1/sqrtf(x*x + y*y + z*z);
@@ -91,4 +93,5 @@ __global__ void spline_kernel(const int* intervals,const float* coordinate,size_
     else cubic(coefficients+size_t(k)*4*outputs,outputs,f,coordinate[e],v,d);
     values[i]=v;derivatives[i]=d*grid[2];
 }
+} // namespace
 } // namespace lsc_cuda

@@ -1,6 +1,8 @@
 #pragma once
 #include "mace_lsc_cuda_sources.cuh"
 namespace lsc_cuda {
+// Internal linkage: the kernels are included by more than one CUDA translation unit.
+namespace {
 __global__ void local_contraction_reverse(int N, int C, const int* types, const float* M_weights, const float* A,
                                       const float* M_adj, float* A_adj) {
     const long i = (long)blockIdx.x*blockDim.x + threadIdx.x;
@@ -343,4 +345,5 @@ __global__ void edge_energy_partition(int E,const int* senders,const int* receiv
     const double value=0.5*flux[e]*(fx*vectors[size_t(e)*3]+fy*vectors[size_t(e)*3+1]+fz*vectors[size_t(e)*3+2]);
     atomicAdd(energies+senders[e],value);atomicAdd(energies+receivers[e],value);
 }
+} // namespace
 } // namespace lsc_cuda

@@ -1,6 +1,8 @@
 #pragma once
 #include "mace_lsc_cuda_sources.cuh"
 namespace lsc_cuda {
+// Internal linkage: the kernels are included by more than one CUDA translation unit.
+namespace {
 __global__ void seed_partial_layers(int owned,int all,const double* layers,double* partial){
     size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(k>=size_t(owned)*8)return;
     int t=k/(size_t(owned)*4);size_t j=k%(size_t(owned)*4);partial[size_t(t)*all*4+j]=layers[k];
@@ -31,4 +33,5 @@ __global__ void publish_potentials(int owned,int all,const int* owners,const dou
 __global__ void pack_density_potentials(int count,const int* slots,const double* phi,double* values){
     size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(k<size_t(count)*4)values[k]=phi[size_t(slots[k/4])*4+k%4];
 }
+} // namespace
 } // namespace lsc_cuda

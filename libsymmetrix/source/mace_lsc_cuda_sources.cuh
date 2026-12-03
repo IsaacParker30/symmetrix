@@ -2,6 +2,8 @@
 #include "mace_lsc_cuda_local.cuh"
 
 namespace lsc_cuda {
+// Internal linkage: the kernels are included by more than one CUDA translation unit.
+namespace {
 // Polar's modulation operation: separate scalar/vector channel weights,
 // with the same vector weight applied to all three magnetic components.
 __global__ void source_modulate(int N,const float* hidden,const float* weights,float* features)
@@ -175,4 +177,5 @@ __global__ void source_dipole(const double* formal,const double* atomic,const do
         if(not source_finite(value))atomicOr(error,2);
     }
 }
+} // namespace
 } // namespace lsc_cuda

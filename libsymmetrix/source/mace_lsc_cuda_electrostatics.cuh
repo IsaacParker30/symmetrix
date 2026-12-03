@@ -10,6 +10,8 @@
 #include <vector>
 
 namespace lsc_cuda {
+// Internal linkage: the kernels are included by more than one CUDA translation unit.
+namespace {
 struct ElectrostaticParameters {
     double field_constant,sigma2,sigma,offset,epsilon,a[2],self_recip[4],self_real[4],displacements[9];
     bool include_self;
@@ -175,4 +177,5 @@ __global__ void electrostatic_reciprocal_strain(int N,ElectrostaticParameters p,
             for(int b=0;b<3;++b)terms[size_t(3*a+b)*stride+offset+t]=-dk*k[b]-(a==b?e:0.);}
     }
 }
+} // namespace
 } // namespace lsc_cuda

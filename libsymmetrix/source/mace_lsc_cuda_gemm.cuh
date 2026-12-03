@@ -6,6 +6,8 @@
 #include <vector>
 
 namespace lsc_cuda {
+// Internal linkage: the kernels are included by more than one CUDA translation unit.
+namespace {
 // Polar's high/low FP16 tensor-core GEMM, unchanged apart from namespace/macro.
 // FP32 fallbacks and the dispatch heuristic live in DeviceData::gemm.
 struct GemmDesc {
@@ -201,4 +203,5 @@ void gemm_batches(std::vector<GemmDesc>& pending, int num_sms, cudaStream_t s)
 
 
 #undef LSC_TENSOR_CORES
+} // namespace
 } // namespace lsc_cuda

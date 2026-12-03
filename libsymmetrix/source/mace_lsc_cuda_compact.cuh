@@ -2,6 +2,8 @@
 #include "mace_lsc_cuda_sources.cuh"
 
 namespace lsc_cuda {
+// Internal linkage: the kernels are included by more than one CUDA translation unit.
+namespace {
 constexpr int compact_basis=64;
 
 // Foundation Phi0 pattern. One receiver/species block accumulates 64 radial
@@ -87,4 +89,5 @@ __global__ void __launch_bounds__(compact_basis,8) compact_first_density_reverse
         }
     }
 }
+} // namespace
 } // namespace lsc_cuda

@@ -14,6 +14,7 @@
 #include "mace_lsc_cuda_gemm.cuh"
 #include "mace_lsc_cuda_reverse.cuh"
 #include "mace_lsc_cuda_compact.cuh"
+#include "mace_cuda_backbone.cuh"
 #include <algorithm>
 #include <bit>
 #include <type_traits>
@@ -23,56 +24,18 @@
 #include <stdexcept>
 #include <utility>
 
-namespace {
-void check(cudaError_t result, const char* what)
-{
-    if (result != cudaSuccess) throw std::runtime_error(std::string("MACELSCCuda: ")+what+": "+cudaGetErrorString(result));
-}
-void check(cublasStatus_t result, const char* what)
-{
-    if (result != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(std::string("MACELSCCuda: ")+what+": cuBLAS error "+std::to_string(result));
-}
-struct Allocation {
-    void* pointer=nullptr;
-    size_t capacity=0;
-    Allocation()=default;
-    Allocation(const Allocation&)=delete;
-    Allocation& operator=(const Allocation&)=delete;
-    Allocation(Allocation&& other) noexcept : pointer(std::exchange(other.pointer,nullptr)), capacity(std::exchange(other.capacity,0)) {}
-    ~Allocation(){if(pointer)cudaFree(pointer);}
-};
-LSCCudaArray host_array(const LSCCudaArray& metadata)
-{
-    LSCCudaArray out;out.dtype=metadata.dtype;out.shape=metadata.shape;
-    const auto n=out.size();
-    if(out.dtype=="float32")out.values=std::vector<float>(n);
-    else if(out.dtype=="float64")out.values=std::vector<double>(n);
-    else if(out.dtype=="int32")out.values=std::vector<std::int32_t>(n);
-    else if(out.dtype=="float16")out.values=std::vector<std::uint16_t>(n);
-    else throw std::runtime_error("MACELSCCuda: unknown parameter dtype");
-    return out;
-}
-} // namespace
-
-struct MACELSCCuda::DeviceData {
-    bool compact_first_active=false;
+struct MACELSCCuda::DeviceData : CudaBackbone {
     bool owned_device_graph=false;
     std::array<bool,2> source_scalar_couplings{};
     std::array<bool,2> owned_available{},owned_complete{};
     std::optional<LSCGraph> graph;
-    int local_stage=0,reverse_stage=0,sender_nodes=0;
     LSCForwardState forward;
     LSCChargeExchange charge_exchange;
     LSCReverseExchange reverse_exchange;
     std::array<double,9> mpi_electrostatic_strain{};
     bool charge_legacy=false;
-    LSCCudaElectrostaticsHook electrostatics_hook;
     bool energy_uses_hook=false;
-    cudaStream_t stream=nullptr;
-    cublasHandle_t blas=nullptr;
-    int device_id=-1,num_sms=0;
-    lsc_cuda::ElectrostaticParameters electrostatic{};
-    double electrostatic_cutoff=0,energy_volume=0;
+    double energy_volume=0;
     int energy_k_count=0;
     std::string energy_mode;
     std::array<double,9> energy_cell{};
@@ -82,151 +45,6 @@ struct MACELSCCuda::DeviceData {
     std::array<double,3> energy_field{},partition_field{};
     // Slab z-shear strain terms dE/dstrain[a][z], a = x, y (graph_longrange sum q_i r_i convention); zero otherwise.
     std::array<double,2> slab_shear{};
-    size_t sgemm_count=0,tensor_core_gemm_count=0;
-    std::map<std::string,int> matrix_shifts;
-    std::map<std::string,std::vector<size_t>> local_layouts;
-    std::map<std::string,Allocation> allocations;
-    std::map<std::string,LSCCudaArray> metadata;
-    std::map<std::string,Allocation> workspace;
-    std::map<std::string,LSCCudaArray> geometry_metadata, spline_metadata, local_metadata, charge_metadata, force_metadata;
-    template<class T> T* buffer(const std::string& name,size_t count) {
-        auto& a=workspace.try_emplace(name).first->second;
-        if(count>std::numeric_limits<size_t>::max()/sizeof(T))
-            throw std::invalid_argument("MACELSCCuda: excessive workspace size");
-        const size_t bytes=count*sizeof(T);
-        if(bytes>a.capacity){
-            void* fresh=nullptr;check(cudaMalloc(&fresh,bytes),"allocate graph workspace");
-            if(a.pointer)cudaFree(a.pointer);
-            a.pointer=fresh;a.capacity=bytes;
-        }
-        return static_cast<T*>(a.pointer);
-    }
-    void active() const {
-        int id=-1;check(cudaGetDevice(&id),"get active device");
-        if(id!=device_id)throw std::runtime_error("MACELSCCuda: activate the model's CUDA device");
-    }
-    std::map<std::string,LSCCudaArray> download(const std::map<std::string,LSCCudaArray>& info) const {
-        active();
-        std::map<std::string,LSCCudaArray> out;
-        for(const auto& [name,array]:info){
-            auto host=host_array(array);
-            if(host.bytes())check(cudaMemcpyAsync(host.data(),workspace.at(name).pointer,host.bytes(),cudaMemcpyDeviceToHost,stream),"read back graph results");
-            out.emplace(name,std::move(host));
-        }
-        check(cudaStreamSynchronize(stream),"complete graph read-back");return out;
-    }
-    void result(std::map<std::string,LSCCudaArray>& info,const std::string& name,
-                const std::string& dtype,std::vector<size_t> shape) {
-        LSCCudaArray a;a.dtype=dtype;a.shape=std::move(shape);info.emplace(name,std::move(a));
-    }
-    template<class T> const T* parameter(const std::string& name) const {
-        return static_cast<const T*>(allocations.at(name).pointer);
-    }
-    template<class T> T* working(const std::string& name) const {
-        return static_cast<T*>(workspace.at(name).pointer);
-    }
-    void gemm(const std::string& weight,int m,int n,int k,const float* a,float* c,bool mixed) {
-        if(m==0 or n==0)return;
-        if(mixed and k%16==0 and n%32==0 and k%4==0 and n%2==0
-           and reinterpret_cast<uintptr_t>(a)%16==0 and reinterpret_cast<uintptr_t>(c)%8==0
-           and (m+127LL)/128*(n/32)>=4*num_sms){
-            std::vector<lsc_cuda::GemmDesc> pending{{a,
-                parameter<__half>(weight+".mixed.forward_hi"),parameter<__half>(weight+".mixed.forward_lo"),
-                c,m,n,k,k,n,0,matrix_shifts.at(weight),1.f,0.f}};
-            lsc_cuda::gemm_batches(pending,num_sms,stream);
-            check(cudaGetLastError(),"launch mixed tensor-core GEMM");++tensor_core_gemm_count;
-        }else{
-            const float one=1.f,zero=0.f;
-            check(cublasSgemm(blas,CUBLAS_OP_N,CUBLAS_OP_N,n,m,k,&one,
-                              parameter<float>(weight),n,a,k,&zero,c,n),"FP32 local linear map");
-            ++sgemm_count;
-        }
-    }
-    void gemm_reverse(const std::string& weight,int m,int n,int k,const float* a,float* c,bool mixed,float beta=1.f) {
-        if(m==0 or n==0)return;
-        if(mixed and k%16==0 and n%32==0 and reinterpret_cast<uintptr_t>(a)%16==0
-           and reinterpret_cast<uintptr_t>(c)%8==0 and (m+127LL)/128*(n/32)>=4*num_sms){
-            std::vector<lsc_cuda::GemmDesc> pending{{a,parameter<__half>(weight+".mixed.reverse_hi"),
-                parameter<__half>(weight+".mixed.reverse_lo"),c,m,n,k,k,n,0,matrix_shifts.at(weight),1.f,beta}};
-            lsc_cuda::gemm_batches(pending,num_sms,stream);check(cudaGetLastError(),"launch mixed reverse GEMM");++tensor_core_gemm_count;
-        }else{
-            const float one=1.f;
-            check(cublasSgemm(blas,CUBLAS_OP_T,CUBLAS_OP_N,n,m,k,&one,parameter<float>(weight),k,a,k,&beta,c,n),"FP32 reverse linear map");
-            ++sgemm_count;
-        }
-    }
-    void linear_reverse(const std::string& name,int nodes,const float* adj,float* input_adj,bool mixed) {
-        size_t in_offset=0,out_offset=0;const int L=metadata.at(name+".out").shape[0];
-        for(int l=0;l<L;++l){const auto weight=name+".weights."+std::to_string(l);const auto& shape=metadata.at(weight).shape;
-            const int in=shape[0],out=shape[1];
-            if(in>0 and out>0)gemm_reverse(weight,nodes*(2*l+1),in,out,adj+size_t(nodes)*out_offset,input_adj+size_t(nodes)*in_offset,mixed);
-            in_offset+=(2*l+1)*in;out_offset+=(2*l+1)*out;
-        }
-    }
-    // Same per-l GEMM layout as Polar::Linear::forward; zero input irreps
-    // (notably the first residual's vector block) still get initialized.
-    void linear(const std::string& name,int nodes,const float* input,float* output,bool mixed) {
-        size_t in_offset=0,out_offset=0;
-        const int L=metadata.at(name+".out").shape[0];
-        for(int l=0;l<L;++l){
-            const auto weight=name+".weights."+std::to_string(l);
-            const auto& shape=metadata.at(weight).shape;
-            const int in=shape[0],out=shape[1],rows=nodes*(2*l+1);
-            auto y=output+size_t(nodes)*out_offset;
-            if(out>0 and rows>0){
-                if(in>0)gemm(weight,rows,out,in,input+size_t(nodes)*in_offset,y,mixed);
-                else check(cudaMemsetAsync(y,0,size_t(rows)*out*sizeof(float),stream),"clear zero-input linear block");
-            }
-            in_offset+=(2*l+1)*in;out_offset+=(2*l+1)*out;
-        }
-        const int scalars=metadata.at(name+".weights.0").shape[1];
-        if(nodes>0 and scalars>0){
-            const size_t count=size_t(nodes)*scalars;
-            lsc_cuda::linear_bias<<<(count+255)/256,256,0,stream>>>(count,scalars,output,parameter<float>(name+".bias"));
-            check(cudaGetLastError(),"launch linear bias");
-        }
-    }
-    // Energy readout of layer t from its features H, written to energies.
-    // A last-layer NonLinearReadoutBlock is linear_1 -> act*silu -> linear_2.
-    bool nonlinear_readout(int t) const {return metadata.count("readout_"+std::to_string(t)+".linear_1.out")>0;}
-    void readout(int t,int nodes,const float* H,float* energies,bool mixed) {
-        const auto name="readout_"+std::to_string(t);
-        if(not nonlinear_readout(t)){linear(name,nodes,H,energies,mixed);return;}
-        const int width=metadata.at(name+".linear_1.weights.0").shape[1];const size_t count=size_t(nodes)*width;
-        auto z=buffer<float>(name+"_hidden",count),a=buffer<float>(name+"_activated",count);
-        linear(name+".linear_1",nodes,H,z,mixed);
-        if(count){lsc_cuda::readout_silu<<<(count+255)/256,256,0,stream>>>(count,parameter<float>(name+".act"),z,a);
-            check(cudaGetLastError(),"launch non-linear readout activation");}
-        linear(name+".linear_2",nodes,a,energies,mixed);
-    }
-    // Accumulates d(sum_i adj_i E_i)/dH into H_adj. The hidden pre-activation
-    // is recomputed from H rather than kept from the forward pass.
-    void readout_reverse(int t,int nodes,const float* H,const float* adj,float* H_adj,bool mixed) {
-        const auto name="readout_"+std::to_string(t);
-        if(not nonlinear_readout(t)){linear_reverse(name,nodes,adj,H_adj,mixed);return;}
-        const int width=metadata.at(name+".linear_1.weights.0").shape[1];const size_t count=size_t(nodes)*width;
-        if(!count)return;
-        auto z=buffer<float>(name+"_hidden",count),g=buffer<float>(name+"_hidden_adjoint",count);
-        linear(name+".linear_1",nodes,H,z,mixed);
-        check(cudaMemsetAsync(g,0,count*sizeof(float),stream),"clear non-linear readout adjoint");
-        linear_reverse(name+".linear_2",nodes,adj,g,mixed);
-        lsc_cuda::readout_silu_reverse<<<(count+255)/256,256,0,stream>>>(count,parameter<float>(name+".act"),z,g);
-        check(cudaGetLastError(),"launch non-linear readout activation derivative");
-        linear_reverse(name+".linear_1",nodes,g,H_adj,mixed);
-    }
-    ~DeviceData(){
-        int previous=-1;cudaGetDevice(&previous);
-        if(device_id>=0)cudaSetDevice(device_id);
-        if(stream)cudaStreamSynchronize(stream);
-        // Release solver plans/captured device resources while this device and
-        // stream are still active. Member destruction happens after this body.
-        electrostatics_hook = {};
-        workspace.clear();
-        allocations.clear();
-        if(blas)cublasDestroy(blas);
-        if(stream)cudaStreamDestroy(stream);
-        if(previous>=0 and previous!=device_id)cudaSetDevice(previous);
-    }
 };
 
 bool lsc_cuda_compiled(){return true;}
@@ -244,62 +62,13 @@ MACELSCCuda::MACELSCCuda(const std::string& filename,const std::string& selected
     auto parameters=prepare_lsc_cuda_parameters(filename,selected_precision);
     if(not lsc_cuda_available())throw std::runtime_error("MACELSCCuda: no usable CUDA device; run inside a GPU allocation");
     device=std::make_unique<DeviceData>();
-    check(cudaGetDevice(&device_id),"get device");device->device_id=device_id;
-    cudaDeviceProp props;
-    check(cudaGetDeviceProperties(&props,device_id),"device properties");
-    device->num_sms=props.multiProcessorCount;
-    device_name=props.name;compute_capability_major=props.major;compute_capability_minor=props.minor;
-    precision=selected_precision;float32_mixed=precision=="float32-mixed";
-    tensor_cores=float32_mixed and props.major>=8;
-    if(tensor_cores){
-        cudaFuncAttributes attributes;
-        check(cudaFuncGetAttributes(&attributes,lsc_cuda::k_gemm<32,32,1,1>),"inspect mixed GEMM kernel");
-        tensor_cores=attributes.ptxVersion>=80;
-        if(tensor_cores){
-            check(cudaFuncSetAttribute(lsc_cuda::k_gemm<128,128,4,2>,cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      lsc_cuda::gemm_smem<128,128>),"configure wide mixed GEMM shared memory");
-            check(cudaFuncSetAttribute(lsc_cuda::k_gemm<128,64,4,2>,cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      lsc_cuda::gemm_smem<128,64>),"configure mixed GEMM shared memory");
-        }
-    }
-    num_elements=parameters.num_elements;num_channels=parameters.num_channels;
-    can_compact_first_layer=parameters.arrays.contains("compact_first.basis");
-    num_interactions=parameters.num_interactions;num_knots=parameters.num_knots;
-    r_cut=parameters.r_cut;r_min=parameters.r_min;atomic_numbers=parameters.atomic_numbers;
-    auto scalar=[&](const std::string& name,size_t i=0){return double(std::get<std::vector<float>>(parameters.arrays.at(name).values).at(i));};
-    auto& ep=device->electrostatic;
-    ep.field_constant=scalar("electrostatics.field_constant");ep.sigma2=scalar("electrostatics.reciprocal.sigma2");
-    ep.sigma=scalar("electrostatics.realspace.sigma");ep.offset=scalar("electrostatics.realspace.offset");
-    ep.epsilon=scalar("electrostatics.realspace.distance_epsilon");
-    for(int i=0;i<2;++i)ep.a[i]=scalar("electrostatics.reciprocal.a",i);
-    for(int i=0;i<4;++i){ep.self_recip[i]=scalar("electrostatics.reciprocal.self_overlap",i);ep.self_real[i]=scalar("electrostatics.realspace.self_overlap",i);}
-    for(int i=0;i<9;++i)ep.displacements[i]=scalar("electrostatics.realspace.offset_vectors",i);
-    ep.include_self=std::get<std::vector<std::int32_t>>(parameters.arrays.at("electrostatics.include_self_interaction").values).at(0)!=0;
-    device->electrostatic_cutoff=scalar("electrostatics.kspace_cutoff");
+    cuda_backbone_setup(*this,*device,parameters);
     // Specialize indices only. Coefficients remain those in the exported model.
     const std::array<std::int32_t,16> source_spec={0,0,0,0,0,128,1,128,0,256,2,128,0,384,3,128};
     for(int t=0;t<2;++t){
         const auto& spec=std::get<std::vector<std::int32_t>>(parameters.arrays.at("sources."+std::to_string(t)+".conv_tp.spec").values);
         device->source_scalar_couplings[t]=std::equal(spec.begin(),spec.end(),source_spec.begin(),source_spec.end());
     }
-    check(cudaStreamCreateWithFlags(&device->stream,cudaStreamNonBlocking),"create stream");
-    check(cublasCreate(&device->blas),"create cuBLAS handle");
-    check(cublasSetStream(device->blas,device->stream),"set cuBLAS stream");
-    for(const auto& [name,array]:parameters.arrays){
-        const std::string ending=".mixed.shift";
-        if(name.ends_with(ending))
-            device->matrix_shifts[name.substr(0,name.size()-ending.size())]=std::get<std::vector<std::int32_t>>(array.values).at(0);
-        LSCCudaArray info;info.dtype=array.dtype;info.shape=array.shape;
-        device->metadata.emplace(name,std::move(info));
-        auto& allocation=device->allocations.try_emplace(name).first->second;
-        if(array.bytes()>0){
-            check(cudaMalloc(&allocation.pointer,array.bytes()),"allocate model parameter");
-            check(cudaMemcpyAsync(allocation.pointer,array.data(),array.bytes(),cudaMemcpyHostToDevice,device->stream),"upload model parameter");
-        }
-        device_parameter_bytes+=array.bytes();
-    }
-    check(cudaStreamSynchronize(device->stream),"complete model upload");
-    parameters_on_device=true;
 }
 MACELSCCuda::~MACELSCCuda()=default;
 
@@ -340,88 +109,7 @@ void MACELSCCuda::prepare_geometry(std::span<const int> types,std::span<const in
     device->local_metadata.clear();device->local_layouts.clear();
     device->sgemm_count=0;device->tensor_core_gemm_count=0;batched_reverse_calls=0;batched_source_reverse_calls=0;batched_source_forward_calls=0;
     device->geometry_metadata.clear();device->spline_metadata.clear();num_nodes=0;num_edges=0;
-    if(types.size()>size_t(std::numeric_limits<int>::max()-1) or senders.size()>size_t(std::numeric_limits<int>::max())
-       or senders.size()!=receivers.size() or vectors.size()!=3*senders.size())
-        throw std::invalid_argument("MACELSCCuda: inconsistent or excessive graph sizes");
-    const int N=types.size(),E=senders.size(),M=sender_nodes;const size_t ne=E,nn=N;
-    const auto stream=device->stream;
-    auto upload=[&](const std::string& name,const auto& input){
-        using T=typename std::decay_t<decltype(input)>::value_type;
-        auto ptr=device->buffer<T>(name,input.size());
-        if(input.size())check(cudaMemcpyAsync(ptr,input.data(),input.size_bytes(),
-            device_inputs?cudaMemcpyDeviceToDevice:cudaMemcpyHostToDevice,stream),"copy graph input");
-        return ptr;
-    };
-    auto dt=upload("node_types",types);auto ds=upload("senders",senders);auto dr=upload("receivers",receivers);
-    auto xyz=upload("edge_vectors",vectors);
-    auto g=device->buffer<float4>("geometry",ne);
-    auto Y=device->buffer<float>("spherical_harmonics",16*ne);
-    auto dY=device->buffer<float>("spherical_harmonics_gradient",48*ne);
-    auto intervals=device->buffer<int>("intervals",ne);
-    auto coordinate=device->buffer<float>("spline_coordinate",ne);
-    auto ni=device->buffer<int>("incoming_count",nn);
-    auto no=device->buffer<int>("outgoing_count",M);
-    auto starts_i=device->buffer<int>("incoming_starts",nn+1);
-    auto starts_o=device->buffer<int>("outgoing_starts",size_t(M)+1);
-    auto ids=device->buffer<int>("edge_ids",ne);
-    auto incoming=device->buffer<int>("incoming_edges",ne);
-    auto outgoing=device->buffer<int>("outgoing_edges",ne);
-    auto sorted_keys=device->buffer<int>("sorted_keys",ne);
-    auto error=device->buffer<int>("error",1);
-    check(cudaMemsetAsync(error,0,sizeof(int),stream),"clear input status");
-    if(N){
-        check(cudaMemsetAsync(ni,0,nn*sizeof(int),stream),"clear incoming counts");
-
-        lsc_cuda::validate_types<<<(N+255LL)/256,256,0,stream>>>(dt,N,num_elements,error);
-        check(cudaGetLastError(),"launch species validation");
-    }
-    if(M)check(cudaMemsetAsync(no,0,size_t(M)*sizeof(int),stream),"clear outgoing counts");
-    if(E){
-        const auto grid=static_cast<const float*>(device->allocations.at("radial_0.grid").pointer);
-        if(M==N)lsc_cuda::geometry_kernel<false><<<(E+127LL)/128,128,0,stream>>>(xyz,ds,dr,N,E,r_min,r_cut,num_knots,grid,g,Y,dY,intervals,coordinate,ni,no,ids,error);
-        else lsc_cuda::geometry_kernel<true><<<(E+127LL)/128,128,0,stream>>>(xyz,ds,dr,N,E,r_min,r_cut,num_knots,grid,g,Y,dY,intervals,coordinate,ni,no,ids,error,M);
-        check(cudaGetLastError(),"launch geometry kernel");
-    }
-    int status=0;check(cudaMemcpyAsync(&status,error,sizeof(int),cudaMemcpyDeviceToHost,stream),"read input status");
-    check(cudaStreamSynchronize(stream),"validate graph geometry");
-    if(status&1)throw std::invalid_argument("MACELSCCuda: node_types species index is out of range");
-    if(status&2)throw std::invalid_argument("MACELSCCuda: edge_index node index is out of range");
-    if(status&4)throw std::invalid_argument("MACELSCCuda: edge_vectors must be finite");
-    if(status&8)throw std::invalid_argument("MACELSCCuda: edge distance must be nonzero and inside [r_min, r_cut]");
-    check(cudaMemsetAsync(starts_i,0,(nn+1)*sizeof(int),stream),"clear incoming starts");
-    check(cudaMemsetAsync(starts_o,0,(size_t(M)+1)*sizeof(int),stream),"clear outgoing starts");
-    if(N){
-        size_t bytes=0;
-        check(cub::DeviceScan::InclusiveSum(nullptr,bytes,ni,starts_i+1,N,stream),"size edge scan");
-        auto temp=device->buffer<char>("scan_temp",bytes);
-        check(cub::DeviceScan::InclusiveSum(temp,bytes,ni,starts_i+1,N,stream),"scan incoming counts");
-    }
-    if(M){
-        size_t bytes=0;
-        check(cub::DeviceScan::InclusiveSum(nullptr,bytes,no,starts_o+1,M,stream),"size outgoing edge scan");
-        auto temp=device->buffer<char>("scan_temp",bytes);
-        check(cub::DeviceScan::InclusiveSum(temp,bytes,no,starts_o+1,M,stream),"scan outgoing counts");
-    }
-    if(E){
-        // CUB radix sorting is stable: preserve original edge order within a node.
-        size_t bytes=0;
-        check(cub::DeviceRadixSort::SortPairs(nullptr,bytes,dr,sorted_keys,ids,incoming,E,0,32,stream),"size edge sort");
-        auto temp=device->buffer<char>("sort_temp",bytes);
-        check(cub::DeviceRadixSort::SortPairs(temp,bytes,dr,sorted_keys,ids,incoming,E,0,32,stream),"sort incoming edges");
-        check(cub::DeviceRadixSort::SortPairs(temp,bytes,ds,sorted_keys,ids,outgoing,E,0,32,stream),"sort outgoing edges");
-    }
-    check(cudaStreamSynchronize(stream),"complete GPU geometry");
-    auto& info=device->geometry_metadata;
-    device->result(info,"geometry","float32",{ne,4});
-    device->result(info,"spherical_harmonics","float32",{ne,16});
-    device->result(info,"spherical_harmonics_gradient","float32",{ne,3,16});
-    device->result(info,"intervals","int32",{ne});
-    device->result(info,"spline_coordinate","float32",{ne});
-    for(const auto& prefix:{"incoming","outgoing"}){
-        device->result(info,std::string(prefix)+"_starts","int32",{std::string(prefix)=="incoming"?nn+1:size_t(M)+1});
-        device->result(info,std::string(prefix)+"_edges","int32",{ne});
-    }
-    num_nodes=N;num_edges=E;has_geometry=true;
+    cuda_backbone_geometry(*this,*device,types,senders,receivers,vectors,sender_nodes,device_inputs);
 }
 
 std::map<std::string,LSCCudaArray> MACELSCCuda::download_geometry() const
@@ -483,40 +171,11 @@ double MACELSCCuda::evaluate_local()
 }
 void MACELSCCuda::compact_first_forward()
 {
-    const int N=num_nodes,T=num_elements,C=num_channels,F=T*lsc_cuda::compact_basis;
-    const auto stream=device->stream;const size_t nn=N;
-    auto density=device->buffer<float>("compact_first_density",nn*16*F);
-    const auto types=device->working<int>(device->sender_nodes==N?"node_types":"node_types_all");
-    lsc_cuda::compact_first_density<<<dim3(N,T),lsc_cuda::compact_basis,0,stream>>>(N,T,
-        device->working<int>("incoming_starts"),device->working<int>("incoming_edges"),
-        device->working<int>("senders"),types,device->working<float>("spherical_harmonics"),
-        device->working<int>("intervals"),device->working<float>("spline_coordinate"),
-        device->parameter<float>("compact_first.basis"),device->parameter<float>("compact_first.cg"),density);
-    check(cudaGetLastError(),"compact first-layer neighbor density");++compact_first_forward_calls;
-    auto A=device->working<float>("A0");
-    for(int l=0;l<4;++l)device->gemm("compact_first.weights."+std::to_string(l),N*(2*l+1),C,F,
-        density+nn*l*l*F,A+nn*l*l*C,float32_mixed&&tensor_cores);
-    lsc_cuda::linear_bias<<<(nn*C+255)/256,256,0,stream>>>(nn*C,C,A,device->parameter<float>("linear_0.bias"));
-    check(cudaGetLastError(),"compact first-layer scalar bias");
+    cuda_compact_first_forward(*this,*device);
 }
 void MACELSCCuda::compact_first_reverse(const float* a_adj)
 {
-    const int N=num_nodes,T=num_elements,C=num_channels,F=T*lsc_cuda::compact_basis;
-    const auto stream=device->stream;const size_t nn=N;
-    auto adj=device->buffer<float>("compact_first_density_adjoint",nn*16*F);
-    // Each angular block is fully overwritten. Existing reverse maps retain
-    // their accumulating beta=1 behavior; only this new buffer uses beta=0.
-    for(int l=0;l<4;++l)device->gemm_reverse("compact_first.weights."+std::to_string(l),N*(2*l+1),F,C,
-        a_adj+nn*l*l*C,adj+nn*l*l*F,float32_mixed&&tensor_cores,0.f);
-    const auto types=device->working<int>(device->sender_nodes==N?"node_types":"node_types_all");
-    lsc_cuda::compact_first_density_reverse<<<dim3(N,T),lsc_cuda::compact_basis,0,stream>>>(N,T,
-        device->working<int>("incoming_starts"),device->working<int>("incoming_edges"),
-        device->working<int>("senders"),types,device->working<float4>("geometry"),
-        device->working<float>("spherical_harmonics"),device->working<float>("spherical_harmonics_gradient"),
-        device->working<int>("intervals"),device->working<float>("spline_coordinate"),
-        device->parameter<float>("compact_first.basis"),device->parameter<float>("radial_0.grid"),
-        device->parameter<float>("compact_first.cg"),adj,device->working<double>("edge_gradient"));
-    check(cudaGetLastError(),"compact first-layer reverse density");++compact_first_reverse_calls;
+    cuda_compact_first_reverse(*this,*device,a_adj);
 }
 void MACELSCCuda::compute_first_layer()
 {
@@ -525,111 +184,15 @@ void MACELSCCuda::compute_first_layer()
     device->local_metadata.clear();device->local_layouts.clear();
     device->sgemm_count=0;device->tensor_core_gemm_count=0;batched_reverse_calls=0;batched_source_reverse_calls=0;batched_source_forward_calls=0;
     compact_first_forward_calls=0;compact_first_reverse_calls=0;
-    device->compact_first_active=use_compact_first_layer&&can_compact_first_layer;
     if(not has_geometry)throw std::runtime_error("MACELSCCuda: compute geometry first");
-    const int N=num_nodes,C=num_channels,M=device->sender_nodes;
     if(device->owned_device_graph){device->owned_available={};device->owned_complete={};}
     else device->forward.reset(graph_layout());
-    if(M>std::numeric_limits<int>::max()/7)
-        throw std::invalid_argument("MACELSCCuda: excessive local linear row count");
-    const size_t nn=N;const auto stream=device->stream;
-    const bool mixed=float32_mixed and tensor_cores;
-    auto initial=device->buffer<float>("initial_features",nn*C);
-    auto energies=device->buffer<float>("layer_node_energies",2*nn);
-    auto node_energies=device->buffer<double>("local_node_energies",nn);
-    auto total=device->buffer<double>("local_energy_device",1);
-    // Reserve the shared scratch buffers once at their maximum width. No
-    // per-edge radial outputs are materialized by either interaction layer.
-    device->buffer<float>("local_up_0",size_t(M)*C);
-    device->buffer<float>("local_up_1",size_t(M)*4*C);
-    auto message=device->buffer<float>("local_message",nn*40*C);
-    auto residual=device->buffer<float>("local_residual",nn*4*C);
-    for(int t=0;t<2;++t){
-        device->buffer<float>("A"+std::to_string(t),nn*16*C);
-        device->buffer<float>("M"+std::to_string(t),nn*4*C);
-        device->buffer<float>("H"+std::to_string(t+1),nn*4*C);
-    }
-    if(N){
-
-        const auto types=device->working<int>("node_types");
-        lsc_cuda::initial_features<<<(nn*C+255)/256,256,0,stream>>>(N,types,device->parameter<float>("initial_embedding"),initial);
-        check(cudaGetLastError(),"launch initial local features");
-        const auto starts=device->working<int>("incoming_starts");
-        const auto order=device->working<int>("incoming_edges");
-        const auto senders=device->working<int>("senders");
-        const auto Y=device->working<float>("spherical_harmonics");
-        const auto intervals=device->working<int>("intervals");
-        const auto coordinate=device->working<float>("spline_coordinate");
-        if(M!=N){
-            auto all=device->buffer<float>("initial_all",size_t(M)*C);
-            lsc_cuda::initial_features<<<(size_t(M)*C+255)/256,256,0,stream>>>(M,device->working<int>("node_types_all"),device->parameter<float>("initial_embedding"),all);
-            check(cudaGetLastError(),"initialize ghost species embeddings");
-        }
-        evaluate_local_layer(0);
-    }
+    cuda_backbone_first_layer(*this,*device);
     device->local_stage=1;publish_forward_features(1);
 }
 void MACELSCCuda::evaluate_local_layer(int t)
 {
-    const int N=num_nodes,C=num_channels;const size_t nn=N;const auto stream=device->stream;
-    const bool mixed=float32_mixed && tensor_cores;
-    const auto types=device->working<int>("node_types"),starts=device->working<int>("incoming_starts"),order=device->working<int>("incoming_edges"),senders=device->working<int>("senders"),intervals=device->working<int>("intervals");
-    const auto Y=device->working<float>("spherical_harmonics"),coordinate=device->working<float>("spline_coordinate");
-    auto message=device->working<float>("local_message"),residual=device->working<float>("local_residual"),energies=device->working<float>("layer_node_energies");
-    const float* input=device->working<float>(t==0?"initial_features":"H1");
-    const int input_nodes=device->sender_nodes;const bool remote=input_nodes!=N;
-    const float* lifted_input=remote?device->working<float>(t==0?"initial_all":"H1_halo"):input;
-
-            const auto suffix="_"+std::to_string(t);
-            auto up=device->working<float>("local_up"+suffix);
-            auto A=device->working<float>("A"+std::to_string(t));
-            auto M=device->working<float>("M"+std::to_string(t));
-            auto H=device->working<float>("H"+std::to_string(t+1));
-            if(t==0&&device->compact_first_active)compact_first_forward();
-            else {
-            device->linear("linear_up"+suffix,input_nodes,lifted_input,up,mixed);
-            const auto cg=device->parameter<float>("conv_tp"+suffix+".coefficients");
-            if(remote){
-            if(t==0){
-                lsc_cuda::local_convolution<0,false,true><<<N,C,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
-                    device->parameter<float>("radial_0.coefficients"),nullptr,cg,up,message,input_nodes);
-            }else if(float32_mixed){
-                lsc_cuda::local_convolution<1,true,true><<<N,C,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
-                    device->parameter<float>("radial_1.c01"),device->parameter<__half2>("radial_1.c23"),cg,up,message,input_nodes);
-            }else{
-                lsc_cuda::local_convolution<1,false,true><<<N,C,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
-                    device->parameter<float>("radial_1.coefficients"),nullptr,cg,up,message,input_nodes);
-            }
-            }else{
-            if(t==0){
-                lsc_cuda::local_convolution<0,false><<<N,C,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
-                    device->parameter<float>("radial_0.coefficients"),nullptr,cg,up,message);
-            }else if(float32_mixed){
-                lsc_cuda::local_convolution<1,true><<<N,C,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
-                    device->parameter<float>("radial_1.c01"),device->parameter<__half2>("radial_1.c23"),cg,up,message);
-            }else{
-                lsc_cuda::local_convolution<1,false><<<N,C,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
-                    device->parameter<float>("radial_1.coefficients"),nullptr,cg,up,message);
-            }
-            }
-            check(cudaGetLastError(),"launch fused local convolution");
-            // linear_t includes the exported average-neighbor normalization.
-            device->linear("linear"+suffix,N,message,A,mixed);
-            }
-            lsc_cuda::local_contraction<<<(nn*C+127)/128,128,0,stream>>>(N,C,types,
-                device->parameter<float>("M"+std::to_string(t)+"_weights"),A,M);
-            check(cudaGetLastError(),"launch species-dependent local contraction");
-            device->linear("product_linear"+suffix,N,M,H,mixed);
-            // LSC residuals depend on both the current features and species.
-            // Batch on the GPU and select the applicable rows without a host
-            // gather or transferring learned features off the device.
-            for(int e=0;e<num_elements;++e){
-                device->linear("skip"+suffix+"."+std::to_string(e),N,input,residual,mixed);
-                lsc_cuda::add_species_residual<<<(nn*4*C+255)/256,256,0,stream>>>(N,types,e,residual,H);
-                check(cudaGetLastError(),"add species-dependent local residual");
-            }
-            device->readout(t,N,H,energies+nn*t,mixed);
-
+    cuda_backbone_layer(*this,*device,t);
 }
 void MACELSCCuda::compute_second_layer()
 {
@@ -641,67 +204,12 @@ double MACELSCCuda::compute_readouts()
 {
     device->active();if(device->local_stage!=2)throw std::runtime_error("MACELSCCuda: compute second layer before readouts");
     complete_forward_exchange(2);
-    const int N=num_nodes,C=num_channels;const size_t nn=N;const auto stream=device->stream;
-    const auto types=device->working<int>("node_types");const auto energies=device->working<float>("layer_node_energies");
-    auto node_energies=device->working<double>("local_node_energies"),total=device->working<double>("local_energy_device");
-    if(N){
-
-        lsc_cuda::local_energies<<<(nn+255)/256,256,0,stream>>>(N,types,device->parameter<double>("atomic_energies"),energies,node_energies);
-        check(cudaGetLastError(),"assemble local node energies");
-        size_t bytes=0;
-        check(cub::DeviceReduce::Sum(nullptr,bytes,node_energies,total,N,stream),"size local energy reduction");
-        auto temp=device->buffer<char>("local_reduce_temp",bytes);
-        check(cub::DeviceReduce::Sum(temp,bytes,node_energies,total,N,stream),"reduce local energy");
-    }else{
-        check(cudaMemsetAsync(total,0,sizeof(double),stream),"clear empty local energy");
-    }
-    double energy=0;
-    check(cudaMemcpyAsync(&energy,total,sizeof(double),cudaMemcpyDeviceToHost,stream),"read local energy");
-    check(cudaStreamSynchronize(stream),"complete local GPU evaluation");
-    if((std::bit_cast<std::uint64_t>(energy)&UINT64_C(0x7ff0000000000000))==UINT64_C(0x7ff0000000000000))
-        throw std::invalid_argument("MACELSCCuda: nonfinite local prediction");
-    auto feature=[&](const std::string& name,std::vector<size_t> multiplicities){
-        size_t width=0;for(size_t l=0;l<multiplicities.size();++l)width+=(2*l+1)*multiplicities[l];
-        device->result(device->local_metadata,name,"float32",{nn,width});
-        device->local_layouts[name]=std::move(multiplicities);
-    };
-    feature("initial_features",{size_t(C)});
-    for(int t=0;t<2;++t){
-        feature("A"+std::to_string(t),{size_t(C),size_t(C),size_t(C),size_t(C)});
-        feature("M"+std::to_string(t),{size_t(C),size_t(C)});
-        feature("H"+std::to_string(t+1),{size_t(C),size_t(C)});
-    }
-    device->result(device->local_metadata,"layer_node_energies","float32",{2,nn});
-    device->result(device->local_metadata,"local_node_energies","float64",{nn});
-    local_energy=energy;has_local_results=true;device->local_stage=3;return energy;
+    return cuda_backbone_readouts(*this,*device);
 }
 
 std::map<std::string,LSCCudaArray> MACELSCCuda::download_local(bool diagnostics) const
 {
-    if(not has_local_results)throw std::runtime_error("MACELSCCuda: evaluate local interactions first");
-    if(not diagnostics){
-        std::map<std::string,LSCCudaArray> info;
-        for(const auto& name:{"local_node_energies","layer_node_energies"})info.emplace(name,device->local_metadata.at(name));
-        return device->download(info);
-    }
-    auto out=device->download(device->local_metadata);
-    // This is a diagnostic adapter only. All interaction calculations above
-    // retain Polar's GPU layout and run without intermediate host read-back.
-    for(const auto& [name,multiplicities]:device->local_layouts){
-        auto& array=out.at(name);
-        auto raw=std::move(std::get<std::vector<float>>(array.values));
-        std::vector<float> canonical(raw.size());
-        const size_t width=array.shape[1];size_t offset=0;
-        for(size_t l=0;l<multiplicities.size();++l){
-            const size_t block=(2*l+1)*multiplicities[l];
-            for(int n=0;n<num_nodes;++n)
-                std::copy_n(raw.data()+size_t(num_nodes)*offset+size_t(n)*block,block,
-                            canonical.data()+size_t(n)*width+offset);
-            offset+=block;
-        }
-        array.values=std::move(canonical);
-    }
-    return out;
+    return cuda_backbone_download_local(*this,*device,diagnostics);
 }
 
 void MACELSCCuda::clear_charge_results()
@@ -1121,53 +629,7 @@ void MACELSCCuda::reverse_charges()
 }
 void MACELSCCuda::reverse_local_layer(int t)
 {
-    const int N=num_nodes,E=num_edges,C=num_channels;const size_t nn=N,ne=E;const auto stream=device->stream;
-    const bool mixed=float32_mixed && tensor_cores;
-    const bool compact=t==0&&device->compact_first_active;
-    auto h0=device->working<float>("H1_adjoint"),h1=device->working<float>("H2_adjoint");
-    auto density_adj=device->working<double>("density_energy_gradient"),edge_adj=device->working<double>("edge_gradient");
-        auto m_adj=device->buffer<float>("local_M_adjoint",nn*4*C),a_adj=device->buffer<float>("local_A_adjoint",nn*16*C);
-        auto message_adj=device->buffer<float>("local_message_adjoint",nn*40*C),up_adj=device->buffer<float>("local_up_adjoint",nn*4*C);
-        auto mask=device->buffer<float>("local_masked_adjoint",nn*4*C);
-
-            const auto suffix="_"+std::to_string(t);const float* hidden_adj=t==0?h0:h1;
-            check(cudaMemsetAsync(m_adj,0,nn*4*C*sizeof(float),stream),"clear product adjoint");
-            check(cudaMemsetAsync(a_adj,0,nn*16*C*sizeof(float),stream),"clear interaction adjoint");
-            if(not compact){
-                check(cudaMemsetAsync(message_adj,0,nn*40*C*sizeof(float),stream),"clear message adjoint");
-                check(cudaMemsetAsync(up_adj,0,nn*4*C*sizeof(float),stream),"clear lifted feature adjoint");
-            }
-            device->linear_reverse("product_linear"+suffix,N,hidden_adj,m_adj,mixed);
-            if(t==1)for(int e=0;e<num_elements;++e){
-                lsc_cuda::reverse_mask<<<(nn*4*C+255)/256,256,0,stream>>>(N,C,device->working<int>("node_types"),e,hidden_adj,mask);
-                device->linear_reverse("skip_1."+std::to_string(e),N,mask,h0,mixed);
-            }
-            lsc_cuda::local_contraction_reverse<<<(nn*C+127)/128,128,0,stream>>>(N,C,device->working<int>("node_types"),device->parameter<float>("M"+std::to_string(t)+"_weights"),
-                device->working<float>("A"+std::to_string(t)),m_adj,a_adj);
-            check(cudaGetLastError(),"reverse species product contraction");
-            if(compact){if(E)compact_first_reverse(a_adj);return;}
-            device->linear_reverse("linear"+suffix,N,a_adj,message_adj,mixed);
-            if(E){
-                const auto senders=device->working<int>("senders"),receivers=device->working<int>("receivers");const auto geometry=device->working<float4>("geometry");
-                const auto Y=device->working<float>("spherical_harmonics"),dY=device->working<float>("spherical_harmonics_gradient"),coordinate=device->working<float>("spline_coordinate");
-                const auto intervals=device->working<int>("intervals");const auto cg=device->parameter<float>("conv_tp"+suffix+".coefficients"),grid=device->parameter<float>("radial"+suffix+".grid");
-                const auto up=device->working<float>("local_up"+suffix);
-                if(t==0)lsc_cuda::local_convolution_reverse<0,false><<<E,C,0,stream>>>(N,senders,receivers,geometry,Y,dY,intervals,coordinate,device->parameter<float>("radial_0.coefficients"),nullptr,grid,cg,up,message_adj,up_adj,edge_adj);
-                else if(use_batched_reverse){
-                    if(float32_mixed)
-                        lsc_cuda::local_convolution_reverse_batched<true,false><<<N,C,0,stream>>>(N,N,device->working<int>("incoming_starts"),device->working<int>("incoming_edges"),senders,geometry,Y,dY,intervals,coordinate,device->parameter<float>("radial_1.c01"),device->parameter<__half2>("radial_1.c23"),grid,cg,up,message_adj,up_adj,edge_adj);
-                    else
-                        lsc_cuda::local_convolution_reverse_batched<false,false><<<N,C,0,stream>>>(N,N,device->working<int>("incoming_starts"),device->working<int>("incoming_edges"),senders,geometry,Y,dY,intervals,coordinate,device->parameter<float>("radial_1.coefficients"),nullptr,grid,cg,up,message_adj,up_adj,edge_adj);
-                    ++batched_reverse_calls;
-                }
-                else if(float32_mixed)lsc_cuda::local_convolution_reverse<1,true><<<E,C,0,stream>>>(N,senders,receivers,geometry,Y,dY,intervals,coordinate,device->parameter<float>("radial_1.c01"),device->parameter<__half2>("radial_1.c23"),grid,cg,up,message_adj,up_adj,edge_adj);
-                else lsc_cuda::local_convolution_reverse<1,false><<<E,C,0,stream>>>(N,senders,receivers,geometry,Y,dY,intervals,coordinate,device->parameter<float>("radial_1.coefficients"),nullptr,grid,cg,up,message_adj,up_adj,edge_adj);
-                check(cudaGetLastError(),"reverse fused local convolution");
-            }
-            // The initial species/formal-charge embedding is independent of
-            // Cartesian geometry, so its final discarded adjoint is unnecessary.
-            if(t==1)device->linear_reverse("linear_up_1",N,up_adj,h0,mixed);
-
+    cuda_backbone_reverse_layer(*this,*device,t);
 }
 void MACELSCCuda::reverse_second_layer()
 {

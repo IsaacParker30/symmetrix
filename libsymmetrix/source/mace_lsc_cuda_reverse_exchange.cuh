@@ -1,6 +1,8 @@
 #pragma once
 #include "mace_lsc_cuda_reverse.cuh"
 namespace lsc_cuda {
+// Internal linkage: the kernels are included by more than one CUDA translation unit.
+namespace {
 __global__ void reverse_feature_prefix(int rows,int from,int to,int C,const float* input,float* output,bool add){
     size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(k>=size_t(rows)*4*C)return;
     int n=k/(4*C),lm=(k%(4*C))/C,u=k%C;float x=input[local_row(lm,n,from)*C+u];auto dst=output+local_row(lm,n,to)*C+u;if(add)*dst+=x;else *dst=x;
@@ -27,4 +29,5 @@ __global__ void reverse_force_slots(int owned,int all,const int* types,const flo
 }
 __global__ void reverse_force_packet(int count,int first,double* x,double* packet){size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(k<size_t(count)*3){packet[k]=x[size_t(first)*3+k];x[size_t(first)*3+k]=0;}}
 __global__ void reverse_force_add(int count,const int* slots,const double* packet,double* x){size_t k=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(k<size_t(count)*3)atomicAdd(x+size_t(slots[k/3])*3+k%3,packet[k]);}
+} // namespace
 } // namespace lsc_cuda

@@ -10,6 +10,7 @@
 #include "atom_masks.h"
 #include "comm.h"
 #include "domain.h"
+#include "domain_kokkos.h"
 #include "error.h"
 #include "mace_lsc_cuda.hpp"
 #include "memory_kokkos.h"
@@ -27,7 +28,8 @@ PairSymmetrixMACELSCCudaKokkos::PairSymmetrixMACELSCCudaKokkos(LAMMPS *lmp) :
   execution_space = ExecutionSpaceFromDevice<LMPDeviceType>::space;
   // Host exchange/sorting may modify q, even though LSC overwrites owned q.
   // Sync its DualView before the device write, preserving ghost values too.
-  datamask_read = X_MASK | F_MASK | Q_MASK | TYPE_MASK | TAG_MASK;
+  // IMAGE_MASK: model positions are unwrapped, as in the plain pair (domain->unmap).
+  datamask_read = X_MASK | F_MASK | Q_MASK | TYPE_MASK | TAG_MASK | IMAGE_MASK;
   datamask_modify = F_MASK | Q_MASK | ENERGY_MASK | VIRIAL_MASK;
 }
 
@@ -76,6 +78,10 @@ void PairSymmetrixMACELSCCudaKokkos::compute(int eflag, int vflag)
   auto q = atomKK->k_q.view<LMPDeviceType>();
   auto tags = atomKK->k_tag.view<LMPDeviceType>();
   auto type = atomKK->k_type.view<LMPDeviceType>();
+  auto image = atomKK->k_image.view<LMPDeviceType>();
+  const Few<double, 3> prd(domain->prd);
+  const Few<double, 6> h(domain->h);
+  const int triclinic = domain->triclinic;
   auto ilist = k_list->d_ilist;
   auto numneigh = k_list->d_numneigh;
   auto neighbors = k_list->d_neighbors;
@@ -102,7 +108,13 @@ void PairSymmetrixMACELSCCudaKokkos::compute(int eflag, int vflag)
     indices(ii) = i;
     slots(i) = ii;
     types(ii) = species_map(type(i));
-    for (int d = 0; d < 3; ++d) positions(3 * ii + d) = x(i, d);
+    // The formal-charge polarisation uses absolute positions: unwrap with the image flags so the
+    // dipole, field energy and virial do not jump when LAMMPS re-wraps atoms into the box.
+    // Edge vectors below still use the wrapped/ghost x, which gives the correct minimum images.
+    Few<double, 3> wrapped;
+    for (int d = 0; d < 3; ++d) wrapped[d] = x(i, d);
+    const auto unwrapped = DomainKokkos::unmap(prd, h, triclinic, wrapped, image(i));
+    for (int d = 0; d < 3; ++d) positions(3 * ii + d) = unwrapped[d];
     int count = 0;
     for (int jj = 0; jj < numneigh(i); ++jj) {
       const int j = neighbors(i, jj) & NEIGHMASK;

@@ -32,6 +32,55 @@ def _positive(value, label):
     return value
 
 
+def _silu_scale(activation, width):
+    """Return c for an e3nn scalar activation that computes c * silu(x)."""
+    x = torch.linspace(-4, 4, 9, dtype=torch.float64)[:, None].repeat(1, width)
+    with torch.no_grad():
+        y = activation(x)
+    c = (y[-1, 0] / torch.nn.functional.silu(x[-1, 0])).item()
+    _require(
+        math.isfinite(c)
+        and torch.allclose(y, c * torch.nn.functional.silu(x), rtol=1e-12, atol=0),
+        "the non-linear energy readout activation must be a scaled SiLU",
+    )
+    return c
+
+
+def _validate_energy_readout(readout, index, hidden, label):
+    """Layer 0 needs a linear readout; the last layer may use MACE's MLP readout."""
+    name = type(readout).__name__
+    allowed = ("LinearReadoutBlock",) if index == 0 else (
+        "LinearReadoutBlock",
+        "NonLinearReadoutBlock",
+    )
+    _require(
+        name in allowed,
+        f"{label} energy readout must be {' or '.join(allowed)}; found {name}",
+    )
+    if name == "LinearReadoutBlock":
+        _require(
+            Irreps(readout.linear.irreps_in) == hidden
+            and Irreps(readout.linear.irreps_out) == Irreps("0e"),
+            f"{label} energy readout must map the hidden features to one scalar",
+        )
+        return
+    mlp = Irreps(readout.linear_1.irreps_out)
+    _require(
+        Irreps(readout.linear_1.irreps_in) == hidden
+        and len(mlp) == 1
+        and mlp[0].ir == Irreps("0e")[0].ir
+        and Irreps(readout.linear_2.irreps_in) == mlp
+        and Irreps(readout.linear_2.irreps_out) == Irreps("0e"),
+        f"{label} non-linear energy readout must map the hidden features "
+        "through scalar channels to one scalar",
+    )
+    _require(
+        getattr(readout, "num_heads", 1) == 1,
+        f"{label} non-linear energy readout must have one head",
+    )
+    _silu_scale(readout.non_linearity, mlp.dim)
+
+
 def _oxidation_embedding(block):
     bounds = block.oxidation_state_range.detach().cpu()
     if (
@@ -204,12 +253,7 @@ def validate_lsc_architecture(model):
             all(c.weights_max.shape[0] == len(zs) for c in contractions),
             f"{label} product weights must match the species count",
         )
-        _require_type(readout, "LinearReadoutBlock", f"{label} energy readout")
-        _require(
-            Irreps(readout.linear.irreps_in) == hidden
-            and Irreps(readout.linear.irreps_out) == Irreps("0e"),
-            f"{label} energy readout must map the hidden features to one scalar",
-        )
+        _validate_energy_readout(readout, index, hidden, label)
         _require_type(
             source,
             "OxidationDependentSymmetricPredictionSourceBlock",
@@ -528,7 +572,16 @@ def _learned_parameters_and_splines(model, output, num_spline_points, r_min):
         contraction[f"B{t}_spec"] = [list(term) for term in contraction[f"B{t}_spec"]]
         output.update(contraction)
         output[f"product_linear_{t}"] = _linear(product.linear, hidden, hidden)
-        output[f"readout_{t}"] = _linear(readout.linear, hidden, "0e")
+        if type(readout).__name__ == "NonLinearReadoutBlock":
+            mlp = Irreps(readout.linear_1.irreps_out)
+            # Same layout as Polar's bias readout, with one hidden layer.
+            output[f"readout_{t}"] = {
+                "linear_1": _linear(readout.linear_1, hidden, mlp),
+                "act": _silu_scale(readout.non_linearity, mlp.dim),
+                "linear_2": _linear(readout.linear_2, mlp, "0e"),
+            }
+        else:
+            output[f"readout_{t}"] = _linear(readout.linear, hidden, "0e")
         exported_source = output["sources"][t]
         exported_source["oxidation_embedding"]["linear"] = _linear(
             source.oxidation_state_linear, "8x0e", "128x0e"

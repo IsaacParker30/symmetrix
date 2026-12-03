@@ -181,6 +181,34 @@ struct MACELSCCuda::DeviceData {
             check(cudaGetLastError(),"launch linear bias");
         }
     }
+    // Energy readout of layer t from its features H, written to energies.
+    // A last-layer NonLinearReadoutBlock is linear_1 -> act*silu -> linear_2.
+    bool nonlinear_readout(int t) const {return metadata.count("readout_"+std::to_string(t)+".linear_1.out")>0;}
+    void readout(int t,int nodes,const float* H,float* energies,bool mixed) {
+        const auto name="readout_"+std::to_string(t);
+        if(not nonlinear_readout(t)){linear(name,nodes,H,energies,mixed);return;}
+        const int width=metadata.at(name+".linear_1.weights.0").shape[1];const size_t count=size_t(nodes)*width;
+        auto z=buffer<float>(name+"_hidden",count),a=buffer<float>(name+"_activated",count);
+        linear(name+".linear_1",nodes,H,z,mixed);
+        if(count){lsc_cuda::readout_silu<<<(count+255)/256,256,0,stream>>>(count,parameter<float>(name+".act"),z,a);
+            check(cudaGetLastError(),"launch non-linear readout activation");}
+        linear(name+".linear_2",nodes,a,energies,mixed);
+    }
+    // Accumulates d(sum_i adj_i E_i)/dH into H_adj. The hidden pre-activation
+    // is recomputed from H rather than kept from the forward pass.
+    void readout_reverse(int t,int nodes,const float* H,const float* adj,float* H_adj,bool mixed) {
+        const auto name="readout_"+std::to_string(t);
+        if(not nonlinear_readout(t)){linear_reverse(name,nodes,adj,H_adj,mixed);return;}
+        const int width=metadata.at(name+".linear_1.weights.0").shape[1];const size_t count=size_t(nodes)*width;
+        if(!count)return;
+        auto z=buffer<float>(name+"_hidden",count),g=buffer<float>(name+"_hidden_adjoint",count);
+        linear(name+".linear_1",nodes,H,z,mixed);
+        check(cudaMemsetAsync(g,0,count*sizeof(float),stream),"clear non-linear readout adjoint");
+        linear_reverse(name+".linear_2",nodes,adj,g,mixed);
+        lsc_cuda::readout_silu_reverse<<<(count+255)/256,256,0,stream>>>(count,parameter<float>(name+".act"),z,g);
+        check(cudaGetLastError(),"launch non-linear readout activation derivative");
+        linear_reverse(name+".linear_1",nodes,g,H_adj,mixed);
+    }
     ~DeviceData(){
         int previous=-1;cudaGetDevice(&previous);
         if(device_id>=0)cudaSetDevice(device_id);
@@ -595,7 +623,7 @@ void MACELSCCuda::evaluate_local_layer(int t)
                 lsc_cuda::add_species_residual<<<(nn*4*C+255)/256,256,0,stream>>>(N,types,e,residual,H);
                 check(cudaGetLastError(),"add species-dependent local residual");
             }
-            device->linear("readout"+suffix,N,H,energies+nn*t,mixed);
+            device->readout(t,N,H,energies+nn*t,mixed);
 
 }
 void MACELSCCuda::compute_second_layer()
@@ -1019,7 +1047,7 @@ void MACELSCCuda::reverse_charges()
         for(auto ptr:{h0,h1})check(cudaMemsetAsync(ptr,0,nn*4*C*sizeof(float),stream),"clear hidden adjoints");
         auto ones=device->buffer<float>("force_ones",nn);
         lsc_cuda::reverse_fill<<<(nn+255)/256,256,0,stream>>>(nn,1.f,ones);
-        device->linear_reverse("readout_0",N,ones,h0,mixed);device->linear_reverse("readout_1",N,ones,h1,mixed);
+        device->readout_reverse(0,N,device->working<float>("H1"),ones,h0,mixed);device->readout_reverse(1,N,device->working<float>("H2"),ones,h1,mixed);
         auto sf_adj=device->buffer<float>("source_features_adjoint",nn*4*C);
         auto sender_adj=device->buffer<float>("source_sender_adjoint",nn*4*C),receiver_adj=device->buffer<float>("source_receiver_adjoint",nn*4*C);
         auto multipole_adj=device->buffer<float>("source_multipole_adjoint",nn*4);
@@ -1628,7 +1656,7 @@ void MACELSCCuda::begin_distributed_reverse(std::span<const double> pg,const std
     if(S)lsc_cuda::source_multipole_seed<<<(ss+255)/256,256,0,stream>>>(S,da,mp);
     for(int t=0;t<2;++t){auto halo=device->buffer<float>(t==0?"mpi_H1_adj":"mpi_H2_adj",mm*4*C);
         if(M)check(cudaMemsetAsync(halo,0,mm*4*C*sizeof(float),stream),"clear all-slot hidden derivatives");
-        if(N){check(cudaMemsetAsync(owned,0,nn*4*C*sizeof(float),stream),"clear readout derivatives");device->linear_reverse("readout_"+std::to_string(t),N,ones,owned,mixed);
+        if(N){check(cudaMemsetAsync(owned,0,nn*4*C*sizeof(float),stream),"clear readout derivatives");device->readout_reverse(t,N,device->working<float>(t==0?"H1":"H2"),ones,owned,mixed);
             lsc_cuda::reverse_feature_prefix<<<(nn*4*C+255)/256,256,0,stream>>>(N,N,M,C,owned,halo,true);}
         if(!S)continue;for(auto p:{sf,sa,ra,ha})check(cudaMemsetAsync(p,0,ss*4*C*sizeof(float),stream),"clear source reverse workspace");
         const auto prefix="sources."+std::to_string(t);device->linear_reverse(prefix+".multipoles",S,mp,sf,mixed);

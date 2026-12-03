@@ -105,7 +105,11 @@ void integer(LSCCudaParameters& model, const std::string& name, PackedShape shap
 
 void mixed_matrix(LSCCudaParameters& model, const std::string& name, size_t in, size_t out)
 {
-    if (model.precision != "float32-mixed" or in == 0 or out == 0 or in%16 != 0 or out%32 != 0) return;
+    // Copies are needed whenever either tensor-core guard in mace_lsc_cuda.cpp can pass:
+    // DeviceData::gemm (k=in, n=out: in%16, out%32) or gemm_reverse (k=out, n=in: out%16, in%32).
+    // E.g. a 128->16 readout layer fails the forward guard but passes the reverse one.
+    const bool forward = in%16 == 0 and out%32 == 0, reverse = out%16 == 0 and in%32 == 0;
+    if (model.precision != "float32-mixed" or in == 0 or out == 0 or not (forward or reverse)) return;
     const auto& weights = std::get<std::vector<float>>(model.arrays.at(name).values);
     float top = 0;
     for (float x : weights) top = std::max(top, std::abs(x));
@@ -363,7 +367,18 @@ LSCCudaParameters prepare_lsc_cuda_parameters(const std::string& filename,const 
     real(model,"radial_domain",{2},std::vector<double>{model.r_min,model.r_cut});
     for(int t=0;t<2;++t) {
         const auto suffix="_"+std::to_string(t), number=std::to_string(t);
-        for(const std::string name:{"linear_up","linear","product_linear","readout"})linear(model,name+suffix,j.at(name+suffix));
+        for(const std::string name:{"linear_up","linear","product_linear"})linear(model,name+suffix,j.at(name+suffix));
+        // Last-layer NonLinearReadoutBlock: linear_1 -> act*silu -> linear_2.
+        const auto& readout=j.at("readout"+suffix);
+        if(readout.contains("linear_1")){
+            if(t!=1 or j.at("architecture").at("layers")[t].at("energy_readout")!="NonLinearReadoutBlock")
+                error("readout"+suffix+": a non-linear energy readout is only supported on the last layer");
+            if(readout.at("linear_1").at("out").size()!=1 or readout.at("linear_2").at("in")!=readout.at("linear_1").at("out"))
+                error("readout"+suffix+": inconsistent non-linear readout widths");
+            linear(model,"readout"+suffix+".linear_1",readout.at("linear_1"));
+            linear(model,"readout"+suffix+".linear_2",readout.at("linear_2"));
+            real(model,"readout"+suffix+".act",{1},std::vector<double>{readout.at("act").get<double>()});
+        }else linear(model,"readout"+suffix,readout);
         for(size_t e=0;e<species;++e)linear(model,"skip"+suffix+"."+std::to_string(e),j.at("skip"+suffix)[e]);
         convolution(model,"conv_tp"+suffix,j.at("conv_tp"+suffix));
         const auto B="B"+number,M="M"+number;

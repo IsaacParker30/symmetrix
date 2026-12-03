@@ -261,8 +261,75 @@ Product product(const json& file, int layer, int elements)
     return result;
 }
 
+// Energy readout of one layer from the scalar channels of its features: either
+// MACE's LinearReadoutBlock, or (last layer) its NonLinearReadoutBlock
+// E = linear_2(act * silu(linear_1(h))). The reverse recomputes the small
+// hidden layer from the features instead of keeping forward state.
+struct EnergyReadout {
+    bool nonlinear = false;
+    MACEPolar::Linear linear, linear_2;
+    double act = 0.0;
+
+    void forward(int n, const double* x, int ldx, double* out) const
+    {
+        if (not nonlinear) {
+            linear.forward(n, x, ldx, out, 1, false);
+            return;
+        }
+        const int h = linear.out[0];
+        std::vector<double> a(long(n) * h);
+        linear.forward(n, x, ldx, a.data(), h, false);
+        for (auto& v : a) v = act * v / (1.0 + std::exp(-v));
+        linear_2.forward(n, a.data(), h, out, 1, false);
+    }
+
+    // Accumulates d(sum_i out_adj[i] * E_i)/dx into x_adj.
+    void reverse(int n, const double* x, int ldx, const double* out_adj, double* x_adj, int ldx_adj) const
+    {
+        if (not nonlinear) {
+            linear.reverse(n, out_adj, 1, x_adj, ldx_adj);
+            return;
+        }
+        const int h = linear.out[0];
+        std::vector<double> z(long(n) * h), g(long(n) * h, 0.0);
+        linear.forward(n, x, ldx, z.data(), h, false);
+        linear_2.reverse(n, out_adj, 1, g.data(), h);
+        for (long k = 0; k < long(n) * h; ++k) {
+            const double s = 1.0 / (1.0 + std::exp(-z[k]));
+            g[k] *= act * s * (1.0 + z[k] * (1.0 - s));
+        }
+        linear.reverse(n, g.data(), h, x_adj, ldx_adj);
+    }
+};
+
+EnergyReadout energy_readout(const json& file, const json& info, int t)
+{
+    const auto suffix = "_" + std::to_string(t);
+    const auto layer_path = "architecture.layers[" + std::to_string(t) + "]";
+    const auto name = "readout" + suffix;
+    const auto type = text(field(info, "energy_readout", layer_path), layer_path + ".energy_readout");
+    EnergyReadout result;
+    if (type == "LinearReadoutBlock") {
+        result.linear = linear(field(file, name), name, {C}, {1});
+        return result;
+    }
+    require(t == 1 and type == "NonLinearReadoutBlock", layer_path + ".energy_readout",
+            "expected LinearReadoutBlock (or NonLinearReadoutBlock for the last layer)");
+    const auto& j = field(file, name);
+    const auto& first = field(j, "linear_1", name);
+    const auto& widths = field(first, "out", name + ".linear_1");
+    require(length(widths, name + ".linear_1.out") == 1, name + ".linear_1.out", "expected scalar hidden channels");
+    const int h = integer(widths[0], name + ".linear_1.out[0]", 1);
+    result.nonlinear = true;
+    result.linear = linear(first, name + ".linear_1", {C}, {h});
+    result.linear_2 = linear(field(j, "linear_2", name), name + ".linear_2", {h}, {1});
+    result.act = number(field(j, "act", name), name + ".act", true);
+    return result;
+}
+
 struct Layer {
-    MACEPolar::Linear up, output, product_linear, readout;
+    MACEPolar::Linear up, output, product_linear;
+    EnergyReadout readout;
     std::vector<MACEPolar::Linear> skip;
     Convolution conv;
     Radial radial;
@@ -955,7 +1022,16 @@ MACELSC::~MACELSC() = default;
 
 std::array<std::vector<double>, 2> MACELSC::energy_readout_weights() const
 {
-    return {parameters->layers[0].readout.weights[0], parameters->layers[1].readout.weights[0]};
+    std::array<std::vector<double>, 2> out;
+    for (int t = 0; t < 2; ++t) {
+        const auto& readout = parameters->layers[t].readout;
+        // A non-linear readout has no single weight vector to return.
+        if (readout.nonlinear)
+            throw std::invalid_argument("MACELSC: energy_readout_weights: layer " + std::to_string(t)
+                                        + " has a NonLinearReadoutBlock energy readout, which has no single weight vector");
+        out[t] = readout.linear.weights[0];
+    }
+    return out;
 }
 
 
@@ -1139,7 +1215,7 @@ void MACELSC::reverse_charges()
         const std::vector<double> readout_adj(n, 1.0);
         for (int t = 0; t < 2; ++t) {
             H_adj[t].assign(long(n)*4*C, 0.0);
-            parameters->layers[t].readout.reverse(n, readout_adj.data(), 1, H_adj[t].data(), 4*C);
+            parameters->layers[t].readout.reverse(n, (t == 0 ? H1 : H2).data(), 4*C, readout_adj.data(), H_adj[t].data(), 4*C);
             reverse_source(parameters->sources[t], senders, receivers, parameters->starts, parameters->edges,
                 parameters->outgoing_starts, parameters->outgoing_edges, parameters->radii, parameters->Y,
                 Y_grad, edge_vectors, t == 0 ? H1 : H2, density_energy_gradient, flux_adj, H_adj[t], edge_adj);
@@ -1392,8 +1468,8 @@ double MACELSC::compute_readouts()
     const auto node_types=graph_layout().owned_types();const int n=node_types.size();
     if(n){
     layer_node_energies[0].resize(n); layer_node_energies[1].resize(n);
-    parameters->layers[0].readout.forward(n, H1.data(), 4 * C, layer_node_energies[0].data(), 1, false);
-    parameters->layers[1].readout.forward(n, H2.data(), 4 * C, layer_node_energies[1].data(), 1, false);
+    parameters->layers[0].readout.forward(n, H1.data(), 4 * C, layer_node_energies[0].data());
+    parameters->layers[1].readout.forward(n, H2.data(), 4 * C, layer_node_energies[1].data());
     local_node_energies.resize(n);
     for (int i = 0; i < n; ++i)
         local_node_energies[i] = atomic_energies[node_types[i]] + layer_node_energies[0][i] + layer_node_energies[1][i];
@@ -1581,7 +1657,6 @@ void MACELSC::load_parameters(const LSCModelData& model)
         expect(field(info, "input_irreps", layer_path), layer_path + ".input_irreps", t == 0 ? "128x0e" : "128x0e+128x1o");
         expect(field(info, "target_irreps", layer_path), layer_path + ".target_irreps", "128x0e+128x1o+128x2e+128x3o");
         expect(field(info, "output_irreps", layer_path), layer_path + ".output_irreps", "128x0e+128x1o");
-        expect(field(info, "energy_readout", layer_path), layer_path + ".energy_readout", "LinearReadoutBlock");
         require(integer(field(info, "correlation", layer_path), layer_path + ".correlation") == 3, layer_path + ".correlation", "requires order three");
         number(field(info, "avg_num_neighbors", layer_path), layer_path + ".avg_num_neighbors", true);
         auto& layer = parameters->layers[t];
@@ -1597,7 +1672,7 @@ void MACELSC::load_parameters(const LSCModelData& model)
             layer.skip.push_back(linear(skip[e], "skip" + suffix + "[" + std::to_string(e) + "]", t == 0 ? std::vector<int>{C, 0} : hidden, hidden));
         layer.product = product(file, t, num_elements);
         layer.product_linear = linear(field(file, "product_linear" + suffix), "product_linear" + suffix, hidden, hidden);
-        layer.readout = linear(field(file, "readout" + suffix), "readout" + suffix, {C}, {1});
+        layer.readout = energy_readout(file, info, t);
         const auto& values = field(file, "radial_spline_values" + suffix);
         const auto& derivs = field(file, "radial_spline_derivs" + suffix);
         require(length(values, "radial_spline_values" + suffix) == 1 and length(derivs, "radial_spline_derivs" + suffix) == 1,
@@ -1824,7 +1899,7 @@ void MACELSC::begin_distributed_reverse(std::span<const double> pg,const std::ar
     if(E){sphericart::SphericalHarmonics<double> harmonics(3);harmonics.compute_array_with_gradients(g.edge_vectors().data(),g.edge_vectors().size(),parameters->Y.data(),parameters->Y.size(),parameters->Y_grad.data(),parameters->Y_grad.size());}
     const bool remote=g.uses_remote_ghosts();const int K=remote?M:N;LSCSlotAdjacency adj(g);const auto senders=g.feature_senders();
     for(int t=0;t<2;++t){auto& gradient=parameters->mpi_H_adj[t];gradient.assign(size_t(M)*4*C,0);
-        if(N){std::vector<double> ones(N,1);parameters->layers[t].readout.reverse(N,ones.data(),1,gradient.data(),4*C);}
+        if(N){std::vector<double> ones(N,1);parameters->layers[t].readout.reverse(N,(t==0?H1:H2).data(),4*C,ones.data(),gradient.data(),4*C);}
         if(K){std::vector<double> H=remote?parameters->halo_features[t]:(t==0?H1:H2);
             std::vector<double> da(density.begin(),density.begin()+size_t(K)*4);
             reverse_source(parameters->sources[t],senders,g.receivers(),adj.incoming_starts,adj.incoming_edges,adj.outgoing_starts,adj.outgoing_edges,

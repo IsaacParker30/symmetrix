@@ -34,6 +34,18 @@ __global__ void local_contraction_reverse(int N, int C, const int* types, const 
 
 
 __global__ void reverse_fill(size_t n,float value,float* data){const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i<n)data[i]=value;}
+// Non-linear energy readout activation act*silu(z), as MACE's normalized SiLU.
+__global__ void readout_silu(size_t n,const float* act,const float* z,float* a)
+{
+    const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=n)return;
+    const float x=z[i];a[i]=act[0]*x/(1.f+expf(-x));
+}
+// g *= act*silu'(z) with silu'(z)=s(1+z(1-s)), s the logistic sigmoid.
+__global__ void readout_silu_reverse(size_t n,const float* act,const float* z,float* g)
+{
+    const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=n)return;
+    const float x=z[i],s=1.f/(1.f+expf(-x));g[i]*=act[0]*s*(1.f+x*(1.f-s));
+}
 __global__ void reverse_mask(int N,int C,const int* types,int species,const float* input,float* output)
 {
     const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=size_t(N)*4*C)return;

@@ -25,6 +25,7 @@ namespace LAMMPS_NS {
 // MACE VariationalQuadratic (formal charge baseline) models: one constant-total-charge solve per step over the
 // whole system, so one MPI process. The graph is built on the host (as the LSC host pair); the CUDA style runs the
 // network, heads and electrostatics on the GPU and the projected CG on the host, and also works in a KOKKOS build.
+// symmetrix/mace/vq/cuda/kk (pair_symmetrix_mace_vq_kokkos.h) builds the graph on the device instead.
 template <bool CUDA> class PairSymmetrixMACEVQ : public Pair {
  public:
   PairSymmetrixMACEVQ(class LAMMPS *);
@@ -39,6 +40,17 @@ template <bool CUDA> class PairSymmetrixMACEVQ : public Pair {
  protected:
   void allocate();
   void configure();
+  virtual void request_neighbor_list();
+  // compute() = build_host_graph(), solve(nullptr), write_host_outputs(). The KOKKOS style builds the graph on
+  // the device and passes it to solve(); solve() sets energy, virial and pvector and keeps the warm start.
+  struct DeviceGraph {
+    const int *types, *senders, *receivers;
+    const double *vectors;
+    int edges;
+  };
+  void build_host_graph();
+  void solve(const DeviceGraph *device_graph);
+  void write_host_outputs();
   std::unique_ptr<MACEVQ> cpu;
   std::unique_ptr<MACEVQCuda> gpu;
   bool mixed = false;

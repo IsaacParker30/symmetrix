@@ -30,6 +30,11 @@ void MACEVQCuda::compute_energy_forces(std::span<const int>, std::span<const int
                                        const std::array<bool, 3>&, const std::string&, const std::array<double, 3>&,
                                        bool) { not_built(); }
 std::vector<double> MACEVQCuda::node_energies() { not_built(); }
+void MACEVQCuda::compute_energy_forces_device_graph(std::span<const int>, const int*, int, const int*, const int*,
+                                                    const double*, std::span<const double>,
+                                                    const std::array<double, 9>&, const std::array<bool, 3>&,
+                                                    const std::string&, const std::array<double, 3>&, bool) { not_built(); }
+const double* MACEVQCuda::forces_device() const { not_built(); }
 void MACEVQCuda::set_electrostatics_hook(LSCCudaElectrostaticsHook) { not_built(); }
 void MACEVQCuda::set_electrostatics_host_hook(LSCElectrostaticsHook) { not_built(); }
 void MACEVQCuda::set_mesh_electrostatics(double, int) { not_built(); }

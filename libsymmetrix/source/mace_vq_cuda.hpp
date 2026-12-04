@@ -109,6 +109,18 @@ public:
                                std::span<const double> positions, const std::array<double, 9>& cell,
                                const std::array<bool, 3>& pbc, const std::string& pbc_handling,
                                const std::array<double, 3>& external_field, bool compute_stress);
+    // As compute_energy_forces, with the graph already on the device (e.g. built by the LAMMPS KOKKOS pair from its
+    // device neighbor list): device_node_types (N), device_senders / device_receivers (edges) and
+    // device_edge_vectors (3 x edges) are device pointers read on this evaluator's stream after a device
+    // synchronisation by the caller. node_types and positions are host copies (the charge solve runs on the host).
+    void compute_energy_forces_device_graph(std::span<const int> node_types, const int* device_node_types, int edges,
+                                            const int* device_senders, const int* device_receivers,
+                                            const double* device_edge_vectors, std::span<const double> positions,
+                                            const std::array<double, 9>& cell, const std::array<bool, 3>& pbc,
+                                            const std::string& pbc_handling,
+                                            const std::array<double, 3>& external_field, bool compute_stress);
+    // Device copy of the last forces (3N), valid until the next evaluation.
+    const double* forces_device() const;
     std::vector<double> forces;
     std::array<double, 9> strain_derivative = {};
     std::array<double, 6> virial = {}, stress = {};

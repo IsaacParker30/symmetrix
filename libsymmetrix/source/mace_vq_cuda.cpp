@@ -315,6 +315,12 @@ struct MACEVQCuda::DeviceData : CudaBackbone {
     int hidden = 0, mid = 0;
     std::vector<int> types;          // species of the last graph
     std::vector<double> positions;   // positions of the charge stage
+    struct {  // set only during compute_energy_forces_device_graph
+        bool active = false;
+        const int *types = nullptr, *senders = nullptr, *receivers = nullptr;
+        const double* vectors = nullptr;
+        int edges = 0;
+    } device_graph;
     std::shared_ptr<LSCCudaMesh> mesh;
     // Electrostatics resolved for the last cell (prepare_electrostatics).
     std::string mode;
@@ -468,7 +474,15 @@ void MACEVQCuda::geometry(std::span<const int> types, std::span<const int> sende
     d.geometry_metadata.clear();
     d.spline_metadata.clear();
     num_nodes = num_edges = 0;
-    cuda_backbone_geometry(*this, d, types, senders, receivers, vectors, int(types.size()), false);
+    if (d.device_graph.active) {
+        const auto& g = d.device_graph;
+        const size_t ne = size_t(g.edges);
+        cuda_backbone_geometry(*this, d, std::span<const int>(g.types, types.size()), std::span<const int>(g.senders, ne),
+                               std::span<const int>(g.receivers, ne), std::span<const double>(g.vectors, 3 * ne),
+                               int(types.size()), true);
+    } else {
+        cuda_backbone_geometry(*this, d, types, senders, receivers, vectors, int(types.size()), false);
+    }
     d.types.assign(types.begin(), types.end());
 }
 
@@ -1314,6 +1328,34 @@ void MACEVQCuda::compute_energy_forces(std::span<const int> types, std::span<con
         has_stress_results = compute_stress;
         return 0;
     });
+}
+
+void MACEVQCuda::compute_energy_forces_device_graph(std::span<const int> types, const int* device_types, int edges,
+    const int* device_senders, const int* device_receivers, const double* device_vectors,
+    std::span<const double> positions, const std::array<double, 9>& cell, const std::array<bool, 3>& pbc,
+    const std::string& pbc_handling, const std::array<double, 3>& external_field, bool compute_stress)
+{
+    if (edges < 0 or (not types.empty() and not device_types)
+        or (edges and (not device_senders or not device_receivers or not device_vectors)))
+        throw std::invalid_argument("MACEVQCuda: invalid device graph buffers");
+    auto& g = device->device_graph;
+    g.active = true;
+    g.types = device_types;
+    g.senders = device_senders;
+    g.receivers = device_receivers;
+    g.vectors = device_vectors;
+    g.edges = edges;
+    struct Reset {
+        decltype(g)& graph;
+        ~Reset() { graph = {}; }
+    } reset{g};
+    compute_energy_forces(types, {}, {}, {}, positions, cell, pbc, pbc_handling, external_field, compute_stress);
+}
+
+const double* MACEVQCuda::forces_device() const
+{
+    if (not has_force_results) throw std::runtime_error("MACEVQCuda: no forces computed");
+    return device->working<double>("forces");
 }
 
 std::vector<double> MACEVQCuda::node_energies()

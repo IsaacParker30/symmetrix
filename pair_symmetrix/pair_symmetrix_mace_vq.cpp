@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
 using namespace LAMMPS_NS;
 namespace {
@@ -288,6 +289,11 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::init_style()
   if (fix_monopoles && fixed_elements.empty() && fixed_property.empty() && comm->me == 0)
     error->warning(FLERR, "symmetrix/mace/vq: the model freezes masked monopoles (fix_monopoles) but neither "
                           "fixed_charge_elements nor fixed_charge_property is set: nothing is frozen");
+  request_neighbor_list();
+}
+
+template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::request_neighbor_list()
+{
   neighbor->add_request(this, NeighConst::REQ_FULL);
 }
 
@@ -302,8 +308,16 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::compute(int eflag, int vfla
   ev_init(eflag, vflag);
   if (vflag_atom)
     error->all(FLERR, "symmetrix/mace/vq does not provide per-atom stress; use the global pressure tensor");
+  if (list->inum != atom->nlocal)
+    error->all(FLERR, "symmetrix/mace/vq requires a full neighbor list for every atom");
+  build_host_graph();
+  solve(nullptr);
+  write_host_outputs();
+}
+
+template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::build_host_graph()
+{
   const int n = atom->nlocal;
-  if (list->inum != n) error->all(FLERR, "symmetrix/mace/vq requires a full neighbor list for every atom");
   // Graph over the owned atoms: senders are the owned atoms of the ghost images (atom->map prefers owned
   // atoms), edge vectors x_receiver - x_sender from the wrapped/ghost coordinates (minimum images).
   types.resize(n);
@@ -337,6 +351,11 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::compute(int eflag, int vfla
       for (double x : delta) vectors.push_back(x);
     }
   }
+}
+
+template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::solve(const DeviceGraph *device_graph)
+{
+  const int n = atom->nlocal;
   // Fixed-charge mask (used only by fix_monopoles models).
   mask.clear();
   if (!fixed_elements.empty()) {
@@ -381,22 +400,26 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::compute(int eflag, int vfla
         model.set_vq_warm_start(warm, types);
       else if (!same_order)
         model.reset_vq_warm_start();
-      model.compute_energy_forces(types, senders, receivers, vectors, positions, box, pbc,
-                                  periodic ? "mixed_periodic" : "realspace", field, periodic);
-      for (int i = 0; i < n; ++i)
-        for (int d = 0; d < 3; ++d) atom->f[i][d] += model.forces[size_t(i) * 3 + d];
+      const std::string handling = periodic ? "mixed_periodic" : "realspace";
+      if constexpr (std::is_same_v<std::decay_t<decltype(model)>, MACEVQCuda>) {
+        if (device_graph)
+          model.compute_energy_forces_device_graph(types, device_graph->types, device_graph->edges,
+                                                   device_graph->senders, device_graph->receivers,
+                                                   device_graph->vectors, positions, box, pbc, handling, field,
+                                                   periodic);
+        else
+          model.compute_energy_forces(types, senders, receivers, vectors, positions, box, pbc, handling, field,
+                                      periodic);
+      } else {
+        model.compute_energy_forces(types, senders, receivers, vectors, positions, box, pbc, handling, field,
+                                    periodic);
+      }
       if (eflag_global) eng_vdwl += model.energy;
       if (vflag_global)
         for (int k = 0; k < 6; ++k) virial[k] += model.virial[k];
       for (int d = 0; d < 3; ++d) pvector[d] = model.dipole[d];
       pvector[3] = model.fermi_level;
       pvector[4] = model.cg_iterations;
-      if (atom->q_flag)
-        for (int i = 0; i < n; ++i) atom->q[i] = model.partial_charges[i];
-      if (eflag_atom) {
-        const auto energies = model.node_energies();
-        for (int i = 0; i < n; ++i) eatom[i] += energies[i];
-      }
       // Store dp by tag (and the atom order) for the next step.
       if (warm_start) {
         last_tags.assign(atom->tag, atom->tag + n);
@@ -417,6 +440,29 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::compute(int eflag, int vfla
       evaluate(*gpu);
     else
       evaluate(*cpu);
+  } catch (const std::exception &e) {
+    error->one(FLERR, "symmetrix/mace/vq evaluation failed: {}", e.what());
+  }
+}
+
+template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::write_host_outputs()
+{
+  const int n = atom->nlocal;
+  auto write = [&](auto &model) {
+    for (int i = 0; i < n; ++i)
+      for (int d = 0; d < 3; ++d) atom->f[i][d] += model.forces[size_t(i) * 3 + d];
+    if (atom->q_flag)
+      for (int i = 0; i < n; ++i) atom->q[i] = model.partial_charges[i];
+    if (eflag_atom) {
+      const auto energies = model.node_energies();
+      for (int i = 0; i < n; ++i) eatom[i] += energies[i];
+    }
+  };
+  try {
+    if constexpr (CUDA)
+      write(*gpu);
+    else
+      write(*cpu);
   } catch (const std::exception &e) {
     error->one(FLERR, "symmetrix/mace/vq evaluation failed: {}", e.what());
   }

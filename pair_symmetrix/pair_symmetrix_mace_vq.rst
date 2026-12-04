@@ -1,8 +1,11 @@
 pair_style symmetrix/mace/vq command
-===================================
+====================================
 
 pair_style symmetrix/mace/vq/cuda command
-========================================
+=========================================
+
+pair_style symmetrix/mace/vq/cuda/kk command
+============================================
 
 .. versionadded:: TBD
 
@@ -83,6 +86,8 @@ Restrictions
 The style requires three dimensions, ``units metal``, atom IDs, ``atom_modify map yes``, ``array`` or ``hash``,
 ``newton pair on`` and one MPI process (the charge solve couples all atoms). It supports clusters, slabs
 (``boundary p p f``) and boxes periodic in all three directions. Per-atom virials and binary restart storage of the
-model are not supported. The graph is built on the host; the CUDA style runs the network, heads and
+model are not supported. The CUDA style builds the graph on the host and runs the network, heads and
 electrostatics on the GPU and the conjugate gradient iterations on the host, one GPU operator application per
-iteration. It also runs in a KOKKOS build of LAMMPS, as a host pair style.
+iteration. In a KOKKOS build with CUDA, ``symmetrix/mace/vq/cuda/kk`` (selected by ``-sf kk``) takes the same
+keywords and builds the graph on the GPU from the KOKKOS device neighbor list (``-k on g 1 -sf kk -pk kokkos
+newton on neigh half``); species and positions are copied to the host for the charge solve.

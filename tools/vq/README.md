@@ -47,23 +47,31 @@ pair_coeff * * model.vq.json Cu H O
 ```
 
 See `pair_symmetrix/pair_symmetrix_mace_vq.rst` for all keywords (fields, fixed-charge property, CG settings,
-preconditioner). One MPI process; `boundary p p f` for slabs; also runs in a KOKKOS build
-(`-k on g 1 -sf kk -pk kokkos newton on neigh half`) as a host pair style.
+preconditioner). One MPI process; `boundary p p f` for slabs. In a KOKKOS build,
+`-k on g 1 -sf kk -pk kokkos newton on neigh half` selects `symmetrix/mace/vq/cuda/kk`, which builds the graph on
+the GPU from the KOKKOS neighbor list (same keywords and results; about 1.4x faster at 10k atoms and above).
 
 ## 4. Performance (RTX 5090, FP32 network, mesh, cg_tol 1e-6)
 
-LAMMPS MD, n x n x 1 copies of a 294-atom Cu/water cell, ms/step: 294 atoms 5.8, 2646 atoms 12.3, 10584 atoms
-34.8, 29400 atoms 105.6 (8 to 19 CG iterations per step). The CPU class is about 140 us/atom/step on 16 threads.
-On the systems of the mace-tools speed tests (D3 off), the ASE calculator takes 17.1 / 23.2 / 57.6 ms/step for
-1536 / 3339 / 10836 atoms, about half the time of the fastest mace-tools settings in the same window, with forces
-within 2e-5 eV/A of a tight reference.
+LAMMPS NVE MD, n x n x 1 copies of a 294-atom Cu/water cell, ms/step (8 to 19 CG iterations per step):
+
+| atoms | 294 | 2646 | 10584 | 29400 |
+|---|---|---|---|---|
+| `vq/cuda/kk` (device graph) | 5.6 | 8.6 | 25.6 | 75.8 |
+| `vq/cuda` (host graph) | 5.8 | 12.3 | 34.8 | 105.6 |
+
+The CPU class is about 140 us/atom/step on 16 threads. On the systems of the mace-tools speed tests (same model,
+D3 off, 300 K Langevin, both codes at cg_tol 1e-6 with the two-level preconditioner and a Kolafa order-2 warm
+start), ms/step for 1536 / 3339 / 10836 atoms: mace-tools 35.9 / 47.8 / 108.9, Symmetrix ASE 13.4 / 21.0 / 56.1,
+LAMMPS `vq/cuda/kk` 6.2 / 9.9 / 30.9. Energies agree within 3e-4 meV/atom and forces within 6e-5 eV/A.
 
 ## 5. Limits
 
 - Formal charge baseline models only (see section 1); constant total charge (no constant-potential mode).
 - One MPI process in LAMMPS (the charge solve couples all atoms); no per-atom virial.
-- The graph is built on the host; the GPU class runs the network, heads, electrostatics and the preconditioner on
-  the device and the CG recurrence on the host (one device operator application per iteration).
+- The GPU class runs the network, heads, electrostatics and the preconditioner on the device and the CG
+  recurrence on the host (one device operator application per iteration). The graph is built on the host, except
+  in LAMMPS `vq/cuda/kk`.
 - Direct (Ewald) electrostatics on the GPU are O(N^2): use the mesh beyond a few thousand atoms.
 
 ## 6. Credits

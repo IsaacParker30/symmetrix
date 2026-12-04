@@ -72,6 +72,7 @@ public:
     int cg_max_iter = 2000;
     bool cg_warm_start = true;
     void reset_vq_warm_start();
+    void set_vq_warm_start(std::span<const double> dp, std::span<const int> types);  // as MACEVQ
 
     void compute_energy(std::span<const int> node_types, std::span<const int> senders,
                         std::span<const int> receivers, std::span<const double> edge_vectors,

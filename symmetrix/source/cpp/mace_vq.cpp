@@ -157,6 +157,12 @@ void bind_mace_vq(py::module_& m)
         "Inputs of the next solves: fixed_charge_mask (0/1 per atom, or None/empty = nothing frozen; applied only for "
         "fix_monopoles models) and the total charge (e).")
         .def("reset_vq_warm_start", &MACEVQ::reset_vq_warm_start)
+        .def("set_vq_warm_start", [](MACEVQ& self, py::array dp, py::array node_types) {
+            const auto values = real_array(dp, "dp");
+            const auto types = indices(node_types, "node_types");
+            self.set_vq_warm_start(std::span<const double>(values.data(), size_t(values.size())), types);
+        }, py::arg("dp"), py::arg("node_types"),
+        "Warm start dp [N,4] for the next solve, used if the next species list equals node_types.")
         .def_readonly("total_charge", &MACEVQ::total_charge)
         .def_readonly("fixed_charge_mask", &MACEVQ::fixed_charge_mask)
         .def_readwrite("cg_tol", &MACEVQ::cg_tol, "Stop at |P r| <= cg_tol |P b| (default 1e-6).")
@@ -345,6 +351,12 @@ void bind_mace_vq(py::module_& m)
             self.set_vq_inputs(values, total_charge);
         }, py::arg("fixed_charge_mask"), py::arg("total_charge") = 0.0)
         .def("reset_vq_warm_start", &MACEVQCuda::reset_vq_warm_start)
+        .def("set_vq_warm_start", [](MACEVQCuda& self, py::array dp, py::array node_types) {
+            const auto values = real_array(dp, "dp");
+            const auto types = indices(node_types, "node_types");
+            self.set_vq_warm_start(std::span<const double>(values.data(), size_t(values.size())), types);
+        }, py::arg("dp"), py::arg("node_types"),
+        "Warm start dp [N,4] for the next solve, used if the next species list equals node_types.")
         .def_readonly("total_charge", &MACEVQCuda::total_charge)
         .def_readonly("fixed_charge_mask", &MACEVQCuda::fixed_charge_mask)
         .def_readwrite("cg_tol", &MACEVQCuda::cg_tol)

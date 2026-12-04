@@ -295,6 +295,16 @@ void MACEVQ::reset_vq_warm_start()
     parameters->warm_types.clear();
 }
 
+void MACEVQ::set_vq_warm_start(std::span<const double> dp, std::span<const int> types)
+{
+    if (dp.size() != 4 * types.size())
+        throw std::invalid_argument("MACEVQ: set_vq_warm_start: expected 4 coefficients per atom");
+    for (double value : dp)
+        if (not finite_value(value)) throw std::invalid_argument("MACEVQ: set_vq_warm_start: expected finite values");
+    parameters->warm_dp.assign(dp.begin(), dp.end());
+    parameters->warm_types.assign(types.begin(), types.end());
+}
+
 void MACEVQ::compute_local(std::span<const int> node_types, std::span<const int> senders,
                            std::span<const int> receivers, std::span<const double> edge_vectors)
 {

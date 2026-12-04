@@ -209,7 +209,10 @@ class MACEVQ(Calculator):
             pbc = np.ascontiguousarray(a.pbc, dtype=bool)
             i, j, shift = self._neighbor_list(x, cell, pbc, float(ev.r_cut))
             edges = np.ascontiguousarray([i, j], dtype=np.int32)
-            vectors = np.ascontiguousarray(x[j] - x[i] + shift @ cell)
+            # Periodic image offsets without a BLAS call: a large matmul wakes OpenBLAS's thread pool, whose spinning
+            # threads then compete with the OpenMP threads of the neighbour list (measured 4x slower MD steps).
+            offsets = shift[:, 0:1] * cell[0] + shift[:, 1:2] * cell[1] + shift[:, 2:3] * cell[2]
+            vectors = np.ascontiguousarray(x[j] - x[i] + offsets)
             ev.compute_energy_forces(types, edges, vectors, x, cell, pbc,
                                      "mixed_periodic" if periodic else "realspace", field,
                                      compute_stress=periodic)

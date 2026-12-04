@@ -21,6 +21,7 @@ std::vector<double> MACEVQCuda::coulomb_apply(std::span<const double>, const std
                                               const std::array<bool, 3>&, const std::string&) { not_built(); }
 void MACEVQCuda::set_vq_inputs(std::span<const int>, double) { not_built(); }
 void MACEVQCuda::reset_vq_warm_start() { not_built(); }
+void MACEVQCuda::set_vq_warm_start(std::span<const double>, std::span<const int>) { not_built(); }
 void MACEVQCuda::compute_energy(std::span<const int>, std::span<const int>, std::span<const int>, std::span<const double>,
                                 std::span<const double>, const std::array<double, 9>&, const std::array<bool, 3>&,
                                 const std::string&, const std::array<double, 3>&) { not_built(); }

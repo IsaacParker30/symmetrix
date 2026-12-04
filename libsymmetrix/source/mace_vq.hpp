@@ -71,6 +71,9 @@ public:
     int cg_max_iter = 2000;
     bool cg_warm_start = true;  // start from the previous dp when the species list is unchanged
     void reset_vq_warm_start();
+    // Warm start for the next solve: dp (4 per atom) used if the next species list equals types (e.g. dp carried
+    // across a reordering of the atoms, as the LAMMPS pair does by atom tag). Ignored if cg_warm_start is false.
+    void set_vq_warm_start(std::span<const double> dp, std::span<const int> types);
 
     // Energy (eV): charges stage, constrained solve, then
     // E = E_local + E_Coul(p) [+ slab correction] + field . D(p) + sum_i (1/2 dp_i F_i dp_i + chi_i . dp_i).

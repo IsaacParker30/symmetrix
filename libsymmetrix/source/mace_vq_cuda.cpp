@@ -30,8 +30,11 @@ auto vq_cuda_errors(F&& f)
     try {
         return f();
     } catch (const std::invalid_argument& error) {
+        // Rethrow unchanged (keeping the dynamic type, e.g. a Python hook's exception) unless the prefix changes.
+        if (vq_message(error.what()) == error.what()) throw;
         throw std::invalid_argument(vq_message(error.what()));
     } catch (const std::runtime_error& error) {
+        if (vq_message(error.what()) == error.what()) throw;
         throw std::runtime_error(vq_message(error.what()));
     }
 }
@@ -120,14 +123,25 @@ __global__ void head_reverse(int N, int order, bool drive, int width, int mid, c
     const double r0 = raw[size_t(i) * 2], r1 = raw[size_t(i) * 2 + 1];
     const double graw0 = ga * (r0 > 20.0 ? 1.0 : sigmoid(r0)), graw1 = gb * (r1 > 20.0 ? 1.0 : sigmoid(r1));
     const double* z = z1 + size_t(i) * mid;
-    for (int k = 0; k < width; ++k) {
-        double sum = 0.0;
-        for (int o = 0; o < mid; ++o) {
-            const double sz = sigmoid(z[o]);
-            const double gz = (graw0 * w2[size_t(o) * 2] + graw1 * w2[size_t(o) * 2 + 1]) * sz * (1.0 + z[o] * (1.0 - sz));
-            sum += gz * w1[size_t(k) * mid + o];
+    auto gz = [&](int o) {
+        const double sz = sigmoid(z[o]);
+        return (graw0 * w2[size_t(o) * 2] + graw1 * w2[size_t(o) * 2 + 1]) * sz * (1.0 + z[o] * (1.0 - sz));
+    };
+    constexpr int cached = 64;
+    if (mid <= cached) {
+        double g[cached];
+        for (int o = 0; o < mid; ++o) g[o] = gz(o);
+        for (int k = 0; k < width; ++k) {
+            double sum = 0.0;
+            for (int o = 0; o < mid; ++o) sum += g[o] * w1[size_t(k) * mid + o];
+            gs[size_t(i) * width + k] = float(sum);
         }
-        gs[size_t(i) * width + k] = float(sum);
+    } else {
+        for (int k = 0; k < width; ++k) {
+            double sum = 0.0;
+            for (int o = 0; o < mid; ++o) sum += gz(o) * w1[size_t(k) * mid + o];
+            gs[size_t(i) * width + k] = float(sum);
+        }
     }
     if (drive) {
         gchi[i] = float(p[0]);
@@ -184,6 +198,27 @@ __global__ void node_energies(int N, const double* positions, const double* loca
     }
     for (int d = 0; d < 3; ++d) value += field[d] * (p[0] * positions[size_t(i) * 3 + d] + p[cartesian[d]]);
     out[i] = value;
+}
+
+// Solver operator, on the device: kv = keep * v (before the Coulomb operator).
+__global__ void mask_vector(size_t m, const double* keep, const double* v, double* kv)
+{
+    const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k < m) kv[k] = keep[k] * v[k];
+}
+
+// out = keep * (J kv + F_i kv_i) per atom (F_i: 4x4 hardness, row-major).
+__global__ void hardness_apply(int N, const double* keep, const double* F, const double* kv, const double* Jv, double* out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    const double* f = F + size_t(i) * 16;
+    const double* x = kv + size_t(i) * 4;
+    for (int r = 0; r < 4; ++r) {
+        double fv = 0.0;
+        for (int c = 0; c < 4; ++c) fv += f[4 * r + c] * x[c];
+        out[4 * size_t(i) + r] = keep[4 * size_t(i) + r] * (Jv[4 * size_t(i) + r] + fv);
+    }
 }
 
 } // namespace
@@ -299,6 +334,16 @@ void MACEVQCuda::reset_vq_warm_start()
 {
     device->warm_dp.clear();
     device->warm_types.clear();
+}
+
+void MACEVQCuda::set_vq_warm_start(std::span<const double> dp, std::span<const int> types)
+{
+    if (dp.size() != 4 * types.size())
+        throw std::invalid_argument("MACEVQCuda: set_vq_warm_start: expected 4 coefficients per atom");
+    for (double value : dp)
+        if (not finite_value(value)) throw std::invalid_argument("MACEVQCuda: set_vq_warm_start: expected finite values");
+    device->warm_dp.assign(dp.begin(), dp.end());
+    device->warm_types.assign(types.begin(), types.end());
 }
 
 void MACEVQCuda::geometry(std::span<const int> types, std::span<const int> senders, std::span<const int> receivers,
@@ -581,18 +626,38 @@ void MACEVQCuda::compute_energy(std::span<const int> types, std::span<const int>
         coulomb_host(formal_density, Jp0);
         for (size_t k = 0; k < m; ++k) b[k] = -keep[k] * (Jp0[k] + v_ext[k] + drive[k]);
 
-        std::vector<double> kv(m), Jv;
+        // Operator (J + F) on the masked vector, applied on the device: one upload of v and one download of the
+        // result per CG iteration, no host loops over atoms (except the rank-one slab term). The mask is uploaded once.
+        auto keep_device = d.buffer<double>("vq_solve_keep", m);
+        auto v_device = d.buffer<double>("vq_solve_v", m);
+        auto kv_device = d.buffer<double>("vq_solve_kv", m);
+        auto jv_device = d.buffer<double>("vq_solve_jv", m);
+        auto out_device = d.buffer<double>("vq_solve_result", m);
+        if (m) check(cudaMemcpyAsync(keep_device, keep.data(), m * sizeof(double), cudaMemcpyHostToDevice, d.stream),
+                     "upload solve mask");
+        const auto F_device = d.working<double>("vq_hardness");
         auto apply = [&](const std::vector<double>& v, std::vector<double>& out) {
-            for (size_t k = 0; k < m; ++k) kv[k] = keep[k] * v[k];
-            coulomb_host(kv, Jv);
             out.resize(m);
-            #pragma omp parallel for
-            for (int i = 0; i < n; ++i) {
-                const double* f = hardness.data() + 16 * long(i);
-                for (int r = 0; r < 4; ++r) {
-                    double fv = 0.0;
-                    for (int c = 0; c < 4; ++c) fv += f[4 * r + c] * kv[4 * i + c];
-                    out[4 * i + r] = keep[4 * i + r] * (Jv[4 * i + r] + fv);
+            if (m == 0) return;
+            check(cudaMemcpyAsync(v_device, v.data(), m * sizeof(double), cudaMemcpyHostToDevice, d.stream),
+                  "upload operator input");
+            vq_cuda::mask_vector<<<(m + 255) / 256, 256, 0, d.stream>>>(m, keep_device, v_device, kv_device);
+            coulomb_device(kv_device, jv_device);
+            vq_cuda::hardness_apply<<<(n + 127) / 128, 128, 0, d.stream>>>(n, keep_device, F_device, kv_device,
+                                                                         jv_device, out_device);
+            check(cudaGetLastError(), "apply the solve operator");
+            check(cudaMemcpyAsync(out.data(), out_device, m * sizeof(double), cudaMemcpyDeviceToHost, d.stream),
+                  "read operator output");
+            check(cudaStreamSynchronize(d.stream), "complete operator application");
+            if (d.slab) {
+                // Slab term of J (as coulomb_host) on kv, masked: keep * (field_constant/V) M_z [z_i, 0, 1, 0].
+                const auto& x = d.positions;
+                double moment = 0.0;
+                for (int i = 0; i < n; ++i) moment += keep[4 * i] * v[4 * i] * x[3 * i + 2] + keep[4 * i + 2] * v[4 * i + 2];
+                const double k = d.electrostatic.field_constant * moment / d.volume;
+                for (int i = 0; i < n; ++i) {
+                    out[4 * i] += keep[4 * i] * k * x[3 * i + 2];
+                    out[4 * i + 2] += keep[4 * i + 2] * k;
                 }
             }
         };

@@ -75,16 +75,20 @@ public:
     // Preconditioner of the projected CG (all on the device): "none", "block_jacobi" (per-atom inverses of
     // K (J_ii + F_i) K) or "two_level" (block Jacobi plus a balancing Neumann-Neumann coarse correction on the
     // uniform pattern and cos/sin plane waves of the cg_coarse_waves shortest reciprocal vectors on the free
-    // monopoles, as mace-tools' two_level). The coarse space is reused for cg_coarse_rebuild_every solves (a stale
-    // one leaves the solution exact and only costs iterations; positions are not checked) and rebuilt when the
-    // number of atoms, species, mask, cell, electrostatics or these settings change. If the preconditioned CG breaks
-    // down, the solve is repeated without the preconditioner (preconditioner_fallbacks).
+    // monopoles, as mace-tools' two_level). A stale coarse space leaves the solution exact and only costs
+    // iterations, so it is rebuilt after cg_coarse_rebuild_every solves, when two
+    // consecutive solves need more than 1.25 x the fewest iterations since the build (+2), when the atoms carrying
+    // free monopoles moved by more than 1 A RMS since the build (e.g. relabelled), on a cell change above 2%,
+    // and when the number of atoms, species, mask, electrostatics or these settings change. If the preconditioned CG
+    // breaks down, the solve is repeated without the preconditioner (preconditioner_fallbacks).
     std::string cg_preconditioner = "none";
     int cg_coarse_waves = 200;
-    int cg_coarse_rebuild_every = 50;
+    int cg_coarse_rebuild_every = 1000;
     size_t coarse_builds = 0;
     int coarse_columns = 0;  // rank of the last coarse space (0: block Jacobi alone)
     size_t preconditioner_fallbacks = 0;
+    size_t coarse_adaptive_rebuilds = 0;
+    size_t coarse_relabel_rebuilds = 0;
     void reset_vq_warm_start();
     void set_vq_warm_start(std::span<const double> dp, std::span<const int> types);  // as MACEVQ
 

@@ -35,7 +35,7 @@ atoms.info["external_field"] = (0.0, 0.0, 0.0)         # V/A, default zero
   `"mesh"`; `mesh_spacing` (0.7 A) and `mesh_order` (8).
 - Charge solve: `cg_tol` (1e-6), `cg_max_iter`, `warm_start`, `cg_extrapolation_order` (2: Kolafa's
   predictor over the last 4 solutions; -1: previous solution), `cg_preconditioner` (GPU default `"two_level"`,
-  CPU `"none"`), `cg_coarse_waves` (200), `cg_coarse_rebuild_every` (50).
+  CPU `"none"`), `cg_coarse_waves` (200), `cg_coarse_rebuild_every` (1000; earlier if the solves slow down).
 - Properties: energy, forces, stress, charges, dipole, `fermi_level` (NaN when no monopole is free),
   `density_coefficients`, `delta_density`, `cg_iterations`.
 

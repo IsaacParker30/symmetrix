@@ -330,6 +330,8 @@ struct MACEVQCuda::DeviceData : CudaBackbone {
     std::array<double, 16> self_block{};
     bool coarse_valid = false, coarse_ready = false;
     int coarse_uses = 0, coarse_C = 0;
+    int coarse_best_its = -1, coarse_slow_solves = 0;  // adaptive rebuild: fewest iterations since the build
+    std::vector<double> coarse_positions;                // positions at the build (relabelling check)
     std::vector<int> coarse_types;
     std::vector<double> coarse_keep;
     std::array<double, 9> coarse_cell{};
@@ -731,6 +733,16 @@ std::vector<double> plane_wave_vectors(const std::array<double, 9>& cell, int co
 }
 
 // Inverse of a symmetric positive definite 4x4 (row-major) by Gauss-Jordan with partial pivoting.
+// Inverse of a 3x3 cell (rows = lattice vectors, row-major): fractional coordinates f = x C^-1.
+std::array<double, 9> inverse_cell(const std::array<double, 9>& c)
+{
+    const double det = c[0] * (c[4] * c[8] - c[5] * c[7]) - c[1] * (c[3] * c[8] - c[5] * c[6])
+        + c[2] * (c[3] * c[7] - c[4] * c[6]);
+    return {(c[4] * c[8] - c[5] * c[7]) / det, (c[2] * c[7] - c[1] * c[8]) / det, (c[1] * c[5] - c[2] * c[4]) / det,
+            (c[5] * c[6] - c[3] * c[8]) / det, (c[0] * c[8] - c[2] * c[6]) / det, (c[2] * c[3] - c[0] * c[5]) / det,
+            (c[3] * c[7] - c[4] * c[6]) / det, (c[1] * c[6] - c[0] * c[7]) / det, (c[0] * c[4] - c[1] * c[3]) / det};
+}
+
 std::array<double, 16> inverse4(std::array<double, 16> a)
 {
     std::array<double, 16> inv{};
@@ -774,8 +786,44 @@ bool MACEVQCuda::prepare_preconditioner(const std::vector<double>& keep, const s
     const int N = num_nodes;
     const size_t nn = N;
     if (N == 0) return false;
-    const bool rebuild = not d.coarse_valid or d.coarse_uses >= cg_coarse_rebuild_every or d.coarse_types != d.types
-        or d.coarse_keep != keep or d.coarse_cell != cell or d.coarse_preconditioner != cg_preconditioner
+    // A stale coarse space keeps the solution exact and only costs iterations, so besides the changes that alter its
+    // shape or meaning, rebuild only after cg_coarse_rebuild_every solves, on a cell change above 2% (a barostat moves
+    // the cell every step), or when the solves slow down (see note_coarse_iterations).
+    double cell_change = 0.0, cell_size = 0.0;
+    for (int k = 0; k < 9; ++k) {
+        cell_change = std::max(cell_change, std::abs(cell[k] - d.coarse_cell[k]));
+        cell_size = std::max(cell_size, std::abs(cell[k]));
+    }
+    // RMS minimum-image displacement of the atoms carrying free monopoles since the build. A relabelling of the atoms
+    // (LAMMPS atom sorting, a reordered ASE Atoms) scrambles the per-atom plane-wave values of Q, and such a coarse
+    // space is far worse than none (703 vs 35 iterations, check_adaptive.py): rebuild at once above 1 A. Thermal
+    // motion stays well below; diffusing free atoms rebuild every few hundred steps at most.
+    bool moved = false;
+    if (d.coarse_ready and d.coarse_positions.size() == d.positions.size() and d.volume > 0) {
+        const auto inverse = inverse_cell(d.coarse_cell);
+        double sum = 0.0;
+        int count = 0;
+        for (int i = 0; i < N; ++i) {
+            if (not (keep[4 * i] > 0)) continue;
+            double delta[3], fractional[3];
+            for (int a = 0; a < 3; ++a) delta[a] = d.positions[3 * i + a] - d.coarse_positions[3 * i + a];
+            for (int b = 0; b < 3; ++b) {
+                fractional[b] = delta[0] * inverse[3 * 0 + b] + delta[1] * inverse[3 * 1 + b] + delta[2] * inverse[3 * 2 + b];
+                // periodic directions only (a slab's z is not periodic, and its atoms stay inside the cell)
+                if (b < 2 or not d.slab) fractional[b] -= std::nearbyint(fractional[b]);
+            }
+            for (int a = 0; a < 3; ++a) {
+                const double r = fractional[0] * d.coarse_cell[3 * 0 + a] + fractional[1] * d.coarse_cell[3 * 1 + a]
+                    + fractional[2] * d.coarse_cell[3 * 2 + a];
+                sum += r * r;
+            }
+            ++count;
+        }
+        moved = count > 0 and sum / count > 1.0;
+        if (moved) ++coarse_relabel_rebuilds;
+    }
+    const bool rebuild = not d.coarse_valid or moved or d.coarse_uses >= cg_coarse_rebuild_every or d.coarse_types != d.types
+        or d.coarse_keep != keep or cell_change > 0.02 * cell_size or d.coarse_preconditioner != cg_preconditioner
         or d.coarse_waves != cg_coarse_waves or d.coarse_mode != d.mode or d.coarse_slab != d.slab;
     if (rebuild) build_coarse_space(keep, cell);
     ++d.coarse_uses;
@@ -833,6 +881,9 @@ void MACEVQCuda::build_coarse_space(const std::vector<double>& keep, const std::
     d.coarse_mode = d.mode;
     d.coarse_slab = d.slab;
     d.coarse_uses = 0;
+    d.coarse_best_its = -1;
+    d.coarse_slow_solves = 0;
+    d.coarse_positions = d.positions;
     d.coarse_valid = true;
     ++coarse_builds;
     // Plane waves need a periodic cell (pbc T T T, or a slab with its 3D reciprocal sum); clusters: block Jacobi.
@@ -1045,6 +1096,17 @@ void MACEVQCuda::compute_energy(std::span<const int> types, std::span<const int>
             try {
                 solve = vq_projected_pcg(apply, [&](const std::vector<double>& r, std::vector<double>& z) { apply_preconditioner(r, z); },
                                          b, e, keep, t, dp, cg_tol, cg_max_iter);
+                // Adaptive rebuild: two consecutive solves slower than 1.25 x the fastest since the build (+2) mean the
+                // coarse space has gone stale (atoms carrying free monopoles moved); rebuild before the next solve.
+                if (d.coarse_ready) {
+                    const int best = d.coarse_best_its;
+                    if (best < 0 or solve.iterations < best) d.coarse_best_its = solve.iterations;
+                    d.coarse_slow_solves = best >= 0 and solve.iterations > 1.25 * best + 2 ? d.coarse_slow_solves + 1 : 0;
+                    if (d.coarse_slow_solves >= 2) {
+                        d.coarse_valid = false;
+                        ++coarse_adaptive_rebuilds;
+                    }
+                }
             } catch (const std::runtime_error&) {
                 // Breakdown of the preconditioned recurrence (preconditioner not positive definite on this
                 // problem, e.g. an indefinite hardness block): solve again without it and rebuild next time.

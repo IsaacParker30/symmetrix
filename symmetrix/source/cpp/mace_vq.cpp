@@ -372,6 +372,8 @@ void bind_mace_vq(py::module_& m)
         .def_readonly("coarse_builds", &MACEVQCuda::coarse_builds)
         .def_readonly("coarse_columns", &MACEVQCuda::coarse_columns)
         .def_readonly("preconditioner_fallbacks", &MACEVQCuda::preconditioner_fallbacks)
+        .def_readonly("coarse_adaptive_rebuilds", &MACEVQCuda::coarse_adaptive_rebuilds)
+        .def_readonly("coarse_relabel_rebuilds", &MACEVQCuda::coarse_relabel_rebuilds)
         .def("compute_energy", [](MACEVQCuda& self, py::array node_types, py::array edge_index, py::array edge_vectors,
                                   py::array positions, py::array cell, py::array pbc, const std::string& pbc_handling,
                                   const std::array<double, 3>& external_field) {

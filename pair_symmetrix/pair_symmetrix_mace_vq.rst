@@ -32,9 +32,10 @@ Syntax
   (the guess is then the previous solution carried by atom ID) or the fixed charges, total charge or field change.
 * ``cg_preconditioner none | block_jacobi | two_level`` (CUDA; default ``two_level``): block Jacobi on the per-atom
   4x4 blocks, plus (``two_level``) a coarse correction on plane waves of the ``cg_coarse_waves m`` (default 200)
-  shortest reciprocal vectors on the free monopoles, rebuilt every ``cg_coarse_rebuild_every K`` (default 50) force
-  evaluations and when the box or the fixed charges change (a per-step change of ``fixed_charge_property`` rebuilds
-  every step). Clusters use block Jacobi. The preconditioner changes only the number of iterations, not the
+  shortest reciprocal vectors on the free monopoles. The coarse space is rebuilt every ``cg_coarse_rebuild_every K``
+  (default 1000) force evaluations, earlier when two consecutive solves need clearly more iterations than just after
+  the last build, when the box changes by more than 2 %, and when the fixed charges change (a per-step change of
+  ``fixed_charge_property`` rebuilds every step). Clusters use block Jacobi. The preconditioner changes only the number of iterations, not the
   converged solution; if it breaks down, the solve is repeated without it.
   The CPU style has no preconditioner.
 * One element symbol must be supplied for every LAMMPS atom type.

@@ -52,7 +52,7 @@ template <bool CUDA> class PairSymmetrixMACEVQ : public Pair {
   bool warm_start = true;
   int extrapolation_order = 2;              // cg_extrapolation_order keyword (ASPC order; -1 previous dp)
   std::string preconditioner;               // cg_preconditioner keyword ("" = default for the style)
-  int coarse_waves = 200, coarse_rebuild_every = 50;
+  int coarse_waves = 200, coarse_rebuild_every = 1000;
   std::vector<tagint> last_tags;            // atom order of the last solve
   std::vector<std::string> fixed_elements;  // fixed_charge_elements keyword
   std::string fixed_property;               // fixed_charge_property keyword (i_name of fix property/atom)

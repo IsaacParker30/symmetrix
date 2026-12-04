@@ -35,7 +35,8 @@ class MACEVQ(Calculator):
         Warm start: -1 the previous solution; k >= 0 Kolafa's ASPC predictor of order k over the last k + 2 solutions.
     cg_preconditioner, cg_coarse_waves, cg_coarse_rebuild_every:
         CUDA only: 'none', 'block_jacobi' or 'two_level' (default; block Jacobi plus a plane-wave coarse correction
-        over cg_coarse_waves reciprocal vectors on the free monopoles, rebuilt every cg_coarse_rebuild_every solves).
+        over cg_coarse_waves reciprocal vectors on the free monopoles, rebuilt every cg_coarse_rebuild_every solves,
+        earlier when the solves slow down or the cell changes by more than 2%).
         Clusters use block Jacobi. The CPU evaluator has no preconditioner (None or 'none').
 
     Results: energy, free_energy, forces, stress (periodic cells and slabs), charges, dipole, energies, and
@@ -51,7 +52,7 @@ class MACEVQ(Calculator):
     def __init__(self, model_file, device="cuda", dtype=None, electrostatics="auto", mesh_spacing=0.7,
                  mesh_order=8, external_field=None, total_charge=None, fixed_charge_mask_key="fixed_charge_mask",
                  cg_tol=1e-6, cg_max_iter=2000, warm_start=True, cg_extrapolation_order=2, cg_preconditioner=None,
-                 cg_coarse_waves=200, cg_coarse_rebuild_every=50, **kwargs):
+                 cg_coarse_waves=200, cg_coarse_rebuild_every=1000, **kwargs):
         super().__init__(**kwargs)
         if device not in ("cpu", "cuda"):
             raise ValueError("device must be 'cpu' or 'cuda'")

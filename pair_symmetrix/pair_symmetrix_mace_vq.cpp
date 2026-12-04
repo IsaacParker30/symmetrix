@@ -97,7 +97,7 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::settings(int narg, char **a
   extrapolation_order = 2;
   preconditioner.clear();
   coarse_waves = 200;
-  coarse_rebuild_every = 50;
+  coarse_rebuild_every = 1000;
   fixed_elements.clear();
   fixed_property.clear();
   bool direct = false, mesh = false, order = false;

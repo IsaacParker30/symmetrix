@@ -100,3 +100,24 @@ Validation (39 slabs and 11 bulk frames from the training set, against native fl
 - Tests: `symmetrix/test/lsc/test_ase_fast.py` adds `test_slab_matches_native` and
   `test_slab_correction_only_in_mixed_periodic`, and checks that `T F F`, `F T T` and `T F T` are still rejected.
   These need the frozen reference checkpoint.
+
+## 4. VariationalQuadratic support: LSC code refactored only (branch `symmetrix-vq`)
+
+VQ models (`tools/vq/README.md`) live in their own classes (`MACEVQ`, `MACEVQCuda`, `symmetrix.experimental.MACEVQ`,
+pair styles `symmetrix/mace/vq(/cuda)`). To share the MACE backbone, three commits moved LSC code without changing
+what it computes:
+
+- `4ca61e5`: exporter helpers moved from `extract_mace_lsc.py` into `extract_mace_common.py`.
+- `3ec1c45`: the CPU backbone moved from `mace_lsc.cpp` into `mace_lsc_backbone.hpp`.
+- `d55f89d`: the CUDA backbone host code moved from `mace_lsc_cuda.cpp` / `mace_lsc_cuda_parameters.cpp` into
+  `mace_cuda_backbone.cuh` (the `mace_lsc_cuda_*.cuh` kernel headers were only wrapped in an anonymous namespace, because two CUDA
+  translation units now include them).
+
+Checks after each move (lab book, separation steps 2, 3 and 7, and after every later step):
+
+- The LSC and VQ JSON exports are byte-identical to before (md5).
+- The LSC CPU results (28 cases) are bit-identical to the pre-refactor build.
+- On the GPU, LSC energies, charges and dipoles are identical; forces differ by at most 1.7e-6 eV/A and stress
+  by 1.2e-10 eV/A^3, the run-to-run noise of the GPU reductions.
+
+No LSC behaviour, option or default changed.

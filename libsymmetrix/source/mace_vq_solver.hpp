@@ -4,7 +4,9 @@
 // Method follows LAMMPS: fix electrode/conp "algo cg" (ELECTRODE package; Ahrens-Iwers et al.,
 // J. Chem. Phys. 157, 084801 (2022); projection after Gingrich, MSc thesis 2010) and the total-charge
 // treatment and warm starts of fix qeq/reaxff (Aktulga et al., Parallel Computing 38, 245 (2012)).
-// No LAMMPS code is copied.
+// No LAMMPS code is copied. vq_projected_pcg adds a preconditioner (the GPU class uses the two-level balancing
+// Neumann-Neumann preconditioner of mace-tools' vq_preconditioner.py); VQWarmHistory is Kolafa's always-stable
+// predictor-corrector warm start (J. Kolafa, J. Comput. Chem. 25, 335 (2004); as mace-tools' "warm_kolafa").
 //
 // Solves  A x = b - mu e  subject to  e.x = t,  with A symmetric positive definite on {v : e.v = 0}.
 // Here A = K (J + F) K on the free density coefficients (K: 1 free, 0 frozen), e = 1 on the free

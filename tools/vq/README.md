@@ -1,0 +1,76 @@
+# MACE VariationalQuadratic (VQ) models in Symmetrix
+
+Symmetrix evaluates mace-tools VariationalQuadratic models (`VariationalQuadraticCore`, formal charge baseline) on
+the CPU (`MACEVQ`, float64) and on NVIDIA GPUs (`MACEVQCuda`; FP32 network by default, `float32-mixed` optional).
+Each evaluation solves for the charges and atomic dipoles `p = p0 + dp` at constant total charge:
+`dp` minimises `1/2 dp.(J + F) dp + (chi + J p0 + v_ext).dp`, with the Coulomb operator `J`, the learned
+per-atom hardness `F` and drive `chi`, and the external-field potential `v_ext`. Forces and stress are
+Hellmann-Feynman derivatives at the converged `dp`. Heads, electrostatics and the charge solve are float64 in
+every mode.
+
+## 1. Convert a model
+
+```bash
+symmetrix_extract_mace -m fit_stage2.model -s H O Na Cl Cu -o model.vq.json
+```
+
+The exporter recognises the VQ model and checks what it supports: the formal charge baseline only (p0 = formal
+monopoles, no dipoles, no charge-source stage, no oxidation-state mixer), hardness order 0 or 1, constant total
+charge. Anything else is refused with a message.
+
+## 2. ASE
+
+```python
+from symmetrix.experimental import MACEVQ
+
+atoms.calc = MACEVQ("model.vq.json", device="cuda")   # or device="cpu"
+atoms.info["total_charge"] = 0.0                       # default 0
+atoms.info["external_field"] = (0.0, 0.0, 0.0)         # V/A, default zero
+# atoms.arrays["fixed_charge_mask"]: 1 = monopole frozen at its formal charge (fix_monopoles models)
+```
+
+- Boundaries: clusters, slabs (pbc `T T F`, MACE-SCF `mixed_periodic`: 3D reciprocal sum plus the z dipole
+  correction) and fully periodic cells.
+- `electrostatics`: `"auto"` (mesh for periodic cells and slabs, direct for clusters), `"direct"` (Ewald), or
+  `"mesh"`; `mesh_spacing` (0.7 A) and `mesh_order` (8).
+- Charge solve: `cg_tol` (1e-6), `cg_max_iter`, `warm_start`, `cg_extrapolation_order` (2: Kolafa's
+  predictor over the last 4 solutions; -1: previous solution), `cg_preconditioner` (GPU default `"two_level"`,
+  CPU `"none"`), `cg_coarse_waves` (200), `cg_coarse_rebuild_every` (50).
+- Properties: energy, forces, stress, charges, dipole, `fermi_level` (NaN when no monopole is free),
+  `density_coefficients`, `delta_density`, `cg_iterations`.
+
+## 3. LAMMPS
+
+```
+pair_style symmetrix/mace/vq/cuda mesh 0.7 total_charge 0 fixed_charge_elements H O
+pair_coeff * * model.vq.json Cu H O
+```
+
+See `pair_symmetrix/pair_symmetrix_mace_vq.rst` for all keywords (fields, fixed-charge property, CG settings,
+preconditioner). One MPI process; `boundary p p f` for slabs; also runs in a KOKKOS build
+(`-k on g 1 -sf kk -pk kokkos newton on neigh half`) as a host pair style.
+
+## 4. Performance (RTX 5090, FP32 network, mesh, cg_tol 1e-6)
+
+LAMMPS MD, n x n x 1 copies of a 294-atom Cu/water cell, ms/step: 294 atoms 5.8, 2646 atoms 12.3, 10584 atoms
+34.8, 29400 atoms 105.6 (8 to 19 CG iterations per step). The CPU class is about 140 us/atom/step on 16 threads.
+On the systems of the mace-tools speed tests (D3 off), the ASE calculator takes 17.1 / 23.2 / 57.6 ms/step for
+1536 / 3339 / 10836 atoms, about half the time of the fastest mace-tools settings in the same window, with forces
+within 2e-5 eV/A of a tight reference.
+
+## 5. Limits
+
+- Formal charge baseline models only (see section 1); constant total charge (no constant-potential mode).
+- One MPI process in LAMMPS (the charge solve couples all atoms); no per-atom virial.
+- The graph is built on the host; the GPU class runs the network, heads, electrostatics and the preconditioner on
+  the device and the CG recurrence on the host (one device operator application per iteration).
+- Direct (Ewald) electrostatics on the GPU are O(N^2): use the mesh beyond a few thousand atoms.
+
+## 6. Credits
+
+- The model: mace-tools VariationalQuadratic and its two-level CG preconditioner (`vq_preconditioner.py`).
+- The matrix-free projected conjugate gradient follows LAMMPS `fix electrode/conp` (ELECTRODE package;
+  Ahrens-Iwers et al., J. Chem. Phys. 157, 084801 (2022)); the charge-conserving projection is from Gingrich,
+  MSc thesis (2010). The total-charge treatment and warm starts follow LAMMPS `fix qeq/reaxff` (Aktulga, Fogarty,
+  Pandit, Grama, Parallel Computing 38, 245-259 (2012)). No LAMMPS code is copied.
+- Warm-start extrapolation: J. Kolafa, J. Comput. Chem. 25, 335 (2004) (always-stable predictor-corrector).

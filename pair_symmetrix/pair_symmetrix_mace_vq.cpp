@@ -40,9 +40,10 @@ int atomic_number(const char *symbol)
   return 0;
 }
 
-const char *const keywords[] = {"direct",       "mesh",   "order",       "float32-mixed",
-                                "field",        "total_charge", "cg_tol", "cg_max_iter",
-                                "warm_start",   "fixed_charge_elements", "fixed_charge_property"};
+const char *const keywords[] = {"direct", "mesh", "order", "float32-mixed", "field", "total_charge", "cg_tol",
+                                "cg_max_iter", "warm_start", "fixed_charge_elements", "fixed_charge_property",
+                                "cg_extrapolation_order", "cg_preconditioner", "cg_coarse_waves",
+                                "cg_coarse_rebuild_every"};
 
 bool is_keyword(const char *word)
 {
@@ -93,6 +94,10 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::settings(int narg, char **a
   cg_tol = 1e-6;
   cg_max_iter = 2000;
   warm_start = true;
+  extrapolation_order = 2;
+  preconditioner.clear();
+  coarse_waves = 200;
+  coarse_rebuild_every = 50;
   fixed_elements.clear();
   fixed_property.clear();
   bool direct = false, mesh = false, order = false;
@@ -136,6 +141,26 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::settings(int narg, char **a
     } else if (strcmp(arg[i], "warm_start") == 0) {
       need(1, "yes or no");
       warm_start = utils::logical(FLERR, arg[++i], false, lmp);
+    } else if (strcmp(arg[i], "cg_extrapolation_order") == 0) {
+      need(1, "an integer (-1: previous solution; k >= 0: ASPC order k)");
+      extrapolation_order = utils::inumeric(FLERR, arg[++i], false, lmp);
+      if (extrapolation_order < -1 || extrapolation_order > 8)
+        error->all(FLERR, "symmetrix/mace/vq cg_extrapolation_order must be from -1 through 8");
+    } else if (strcmp(arg[i], "cg_preconditioner") == 0) {
+      need(1, "none, block_jacobi or two_level");
+      preconditioner = arg[++i];
+      if (preconditioner != "none" && preconditioner != "block_jacobi" && preconditioner != "two_level")
+        error->all(FLERR, "symmetrix/mace/vq cg_preconditioner must be none, block_jacobi or two_level");
+      if (!CUDA && preconditioner != "none")
+        error->all(FLERR, "symmetrix/mace/vq (CPU) has no preconditioner; use the /cuda style");
+    } else if (strcmp(arg[i], "cg_coarse_waves") == 0) {
+      need(1, "a positive integer");
+      coarse_waves = utils::inumeric(FLERR, arg[++i], false, lmp);
+      if (coarse_waves < 1) error->all(FLERR, "symmetrix/mace/vq cg_coarse_waves must be positive");
+    } else if (strcmp(arg[i], "cg_coarse_rebuild_every") == 0) {
+      need(1, "a positive integer");
+      coarse_rebuild_every = utils::inumeric(FLERR, arg[++i], false, lmp);
+      if (coarse_rebuild_every < 1) error->all(FLERR, "symmetrix/mace/vq cg_coarse_rebuild_every must be positive");
     } else if (strcmp(arg[i], "fixed_charge_elements") == 0) {
       need(1, "at least one element");
       while (i + 1 < narg && !is_keyword(arg[i + 1])) {
@@ -169,10 +194,16 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::configure()
     model.cg_tol = cg_tol;
     model.cg_max_iter = cg_max_iter;
     model.cg_warm_start = warm_start;
+    model.cg_extrapolation_order = extrapolation_order;
   };
   try {
     if constexpr (CUDA) {
-      if (gpu) apply(*gpu);
+      if (gpu) {
+        apply(*gpu);
+        gpu->cg_preconditioner = preconditioner.empty() ? "two_level" : preconditioner;
+        gpu->cg_coarse_waves = coarse_waves;
+        gpu->cg_coarse_rebuild_every = coarse_rebuild_every;
+      }
     } else {
       if (cpu) apply(*cpu);
     }
@@ -181,6 +212,7 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::configure()
   }
   tag_dp.clear();
   tag_species.clear();
+  last_tags.clear();
 }
 
 template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::coeff(int narg, char **arg)
@@ -326,8 +358,11 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::compute(int eflag, int vfla
                                      domain->xz,   domain->yz, domain->zprd};
   const std::array<bool, 3> pbc = {bool(domain->xperiodic), bool(domain->yperiodic), bool(domain->zperiodic)};
   const bool periodic = pbc[0] && pbc[1];
-  // Warm start by atom tag: valid if every owned atom has a stored dp for the same species.
-  bool have_warm = warm_start && !tag_dp.empty();
+  // Warm start. Same atom order as the last solve: the evaluator continues its own history (ASPC). Otherwise
+  // (sorting, migration): the last dp by atom tag, valid if every owned atom has one for the same species.
+  bool same_order = warm_start && last_tags.size() == size_t(n);
+  for (int i = 0; i < n && same_order; ++i) same_order = last_tags[i] == atom->tag[i];
+  bool have_warm = warm_start && !same_order && !tag_dp.empty();
   if (have_warm) {
     warm.resize(size_t(n) * 4);
     for (int i = 0; i < n && have_warm; ++i) {
@@ -344,7 +379,7 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::compute(int eflag, int vfla
       model.set_vq_inputs(mask, total_charge);
       if (have_warm)
         model.set_vq_warm_start(warm, types);
-      else
+      else if (!same_order)
         model.reset_vq_warm_start();
       model.compute_energy_forces(types, senders, receivers, vectors, positions, box, pbc,
                                   periodic ? "mixed_periodic" : "realspace", field, periodic);
@@ -362,8 +397,9 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::compute(int eflag, int vfla
         const auto energies = model.node_energies();
         for (int i = 0; i < n; ++i) eatom[i] += energies[i];
       }
-      // Store dp by tag for the next step.
+      // Store dp by tag (and the atom order) for the next step.
       if (warm_start) {
+        last_tags.assign(atom->tag, atom->tag + n);
         const size_t size = size_t(atom->map_tag_max) + 1;
         if (tag_species.size() < size) {
           tag_species.resize(size, -1);

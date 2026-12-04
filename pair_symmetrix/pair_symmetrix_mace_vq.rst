@@ -27,6 +27,16 @@ Syntax
   (``fix property/atom i_name``) is 1 (0 or 1 per atom). Use one of the two fixed-charge keywords.
 * ``cg_tol tol`` (default 1e-6), ``cg_max_iter n`` (default 2000), ``warm_start yes/no`` (default yes): projected
   conjugate gradient of the charge solve; stop at a relative projected residual ``tol``.
+* ``cg_extrapolation_order k`` (default 2): warm start from Kolafa's always-stable predictor of order ``k`` over the
+  last ``k + 2`` solutions; ``-1`` uses the previous solution. The history restarts when the atoms are reordered
+  (the guess is then the previous solution carried by atom ID) or the fixed charges, total charge or field change.
+* ``cg_preconditioner none | block_jacobi | two_level`` (CUDA; default ``two_level``): block Jacobi on the per-atom
+  4x4 blocks, plus (``two_level``) a coarse correction on plane waves of the ``cg_coarse_waves m`` (default 200)
+  shortest reciprocal vectors on the free monopoles, rebuilt every ``cg_coarse_rebuild_every K`` (default 50) force
+  evaluations and when the box or the fixed charges change (a per-step change of ``fixed_charge_property`` rebuilds
+  every step). Clusters use block Jacobi. The preconditioner changes only the number of iterations, not the
+  converged solution; if it breaks down, the solve is repeated without it.
+  The CPU style has no preconditioner.
 * One element symbol must be supplied for every LAMMPS atom type.
 
 Examples

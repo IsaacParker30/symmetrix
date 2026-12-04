@@ -183,9 +183,8 @@ struct MACEVQ::Parameters {
     LSCElectrostaticsContext energy_context;
     bool energy_slab = false;
     std::array<double, 3> external_field{}, total_field{};
-    // Warm start: dp of the previous solve and the species list it belongs to.
-    std::vector<double> warm_dp;
-    std::vector<int> warm_types;
+    // Warm start: previous solutions and the species list they belong to.
+    VQWarmHistory warm;
 };
 
 MACEVQ::MACEVQ(std::string filename) : parameters(std::make_unique<Parameters>())
@@ -291,8 +290,7 @@ void MACEVQ::set_vq_inputs(std::span<const int> mask, double charge)
 
 void MACEVQ::reset_vq_warm_start()
 {
-    parameters->warm_dp.clear();
-    parameters->warm_types.clear();
+    parameters->warm.clear();
 }
 
 void MACEVQ::set_vq_warm_start(std::span<const double> dp, std::span<const int> types)
@@ -301,8 +299,7 @@ void MACEVQ::set_vq_warm_start(std::span<const double> dp, std::span<const int> 
         throw std::invalid_argument("MACEVQ: set_vq_warm_start: expected 4 coefficients per atom");
     for (double value : dp)
         if (not finite_value(value)) throw std::invalid_argument("MACEVQ: set_vq_warm_start: expected finite values");
-    parameters->warm_dp.assign(dp.begin(), dp.end());
-    parameters->warm_types.assign(types.begin(), types.end());
+    parameters->warm.reset(std::vector<double>(dp.begin(), dp.end()), std::vector<int>(types.begin(), types.end()));
 }
 
 void MACEVQ::compute_local(std::span<const int> node_types, std::span<const int> senders,
@@ -473,13 +470,17 @@ void MACEVQ::compute_energy(std::span<const int> node_types, std::span<const int
                 }
             }
         };
+        {
+            std::vector<double> signature(keep.begin(), keep.end());
+            signature.push_back(t);
+            signature.insert(signature.end(), external_field.begin(), external_field.end());
+            P.warm.set_problem(std::move(signature));
+        }
         std::vector<double> dp;
-        if (cg_warm_start and P.warm_dp.size() == m and P.warm_types == P.graph.types) dp = P.warm_dp;
-        else dp.assign(m, 0.0);
+        if (not (cg_warm_start and P.warm.guess(P.graph.types, cg_extrapolation_order, m, dp))) dp.assign(m, 0.0);
         const auto solve = vq_projected_cg(apply, b, e, keep, t, dp, cg_tol, cg_max_iter);
         for (double value : dp) require(finite_value(value), "delta_density", "nonfinite solution");
-        P.warm_dp = dp;
-        P.warm_types = P.graph.types;
+        P.warm.push(dp, P.graph.types, cg_extrapolation_order, std::vector<double>(positions.begin(), positions.end()));
         cg_iterations = solve.iterations;
         cg_residual = solve.relative_residual;
         vq_mu = solve.mu;

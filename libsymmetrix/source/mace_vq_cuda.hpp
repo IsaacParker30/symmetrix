@@ -71,6 +71,20 @@ public:
     double cg_tol = 1e-6;
     int cg_max_iter = 2000;
     bool cg_warm_start = true;
+    int cg_extrapolation_order = -1;  // as MACEVQ: < 0 previous dp, k >= 0 ASPC of order k
+    // Preconditioner of the projected CG (all on the device): "none", "block_jacobi" (per-atom inverses of
+    // K (J_ii + F_i) K) or "two_level" (block Jacobi plus a balancing Neumann-Neumann coarse correction on the
+    // uniform pattern and cos/sin plane waves of the cg_coarse_waves shortest reciprocal vectors on the free
+    // monopoles, as mace-tools' two_level). The coarse space is reused for cg_coarse_rebuild_every solves (a stale
+    // one leaves the solution exact and only costs iterations; positions are not checked) and rebuilt when the
+    // number of atoms, species, mask, cell, electrostatics or these settings change. If the preconditioned CG breaks
+    // down, the solve is repeated without the preconditioner (preconditioner_fallbacks).
+    std::string cg_preconditioner = "none";
+    int cg_coarse_waves = 200;
+    int cg_coarse_rebuild_every = 50;
+    size_t coarse_builds = 0;
+    int coarse_columns = 0;  // rank of the last coarse space (0: block Jacobi alone)
+    size_t preconditioner_fallbacks = 0;
     void reset_vq_warm_start();
     void set_vq_warm_start(std::span<const double> dp, std::span<const int> types);  // as MACEVQ
 
@@ -128,4 +142,8 @@ private:
     // out (device, 4N) = dE_Coul/dp at p = v (device, 4N), without the slab term.
     void coulomb_device(const double* v, double* out);
     void coulomb_host(const std::vector<double>& v, std::vector<double>& out);
+    // Preconditioner state for the solve with keep (1 free / 0 frozen per coefficient); returns false for "none".
+    bool prepare_preconditioner(const std::vector<double>& keep, const std::array<double, 9>& cell);
+    void build_coarse_space(const std::vector<double>& keep, const std::array<double, 9>& cell);
+    void apply_preconditioner(const std::vector<double>& r, std::vector<double>& z);
 };

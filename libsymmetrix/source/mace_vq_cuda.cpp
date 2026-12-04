@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
+#include <cusolverDn.h>
 #include "mace_lsc_cuda_sources.cuh"
 #include "mace_lsc_cuda_electrostatics.cuh"
 #include "mace_lsc_cuda_gemm.cuh"
@@ -221,6 +222,92 @@ __global__ void hardness_apply(int N, const double* keep, const double* F, const
     }
 }
 
+// Two-level preconditioner. Q (N x C, column-major): column 0 the uniform pattern, columns 1..w cos(k_c . x),
+// w+1..2w sin(k_c . x), on the free monopoles only (free[i] = keep[4 i]); each column is normalised afterwards.
+__global__ void coarse_patterns(int N, int waves, const double* k, const double* x, const double* keep, double* Q)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int c = blockIdx.y;
+    if (i >= N) return;
+    const double free = keep[4 * size_t(i)];
+    double value = 1.0;
+    if (c > 0) {
+        const int w = (c - 1) % waves;
+        const double phase = k[3 * w] * x[3 * size_t(i)] + k[3 * w + 1] * x[3 * size_t(i) + 1] + k[3 * w + 2] * x[3 * size_t(i) + 2];
+        value = c <= waves ? cos(phase) : sin(phase);
+    }
+    Q[size_t(c) * N + i] = free * value;
+}
+
+// Normalise every column of Q (N x C) to unit length (a zero column stays zero). One block per column.
+__global__ void normalise_columns(int N, double* Q)
+{
+    __shared__ double partial[256];
+    double* column = Q + size_t(blockIdx.x) * N;
+    double sum = 0.0;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) sum += column[i] * column[i];
+    partial[threadIdx.x] = sum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s /= 2) {
+        if (threadIdx.x < s) partial[threadIdx.x] += partial[threadIdx.x + s];
+        __syncthreads();
+    }
+    const double norm = sqrt(partial[0]);
+    if (norm > 0)
+        for (int i = threadIdx.x; i < N; i += blockDim.x) column[i] /= norm;
+}
+
+// v (4N) = monopole vector q (N) in the q slots, zero elsewhere.
+__global__ void expand_monopoles(int N, const double* q, double* v)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    v[4 * size_t(i)] = q[i];
+    v[4 * size_t(i) + 1] = v[4 * size_t(i) + 2] = v[4 * size_t(i) + 3] = 0.0;
+}
+
+// AQ0 (N x C) = the monopole rows of AQ (4N x C), both column-major.
+__global__ void monopole_rows(int N, int C, const double* AQ, double* AQ0)
+{
+    const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k >= size_t(N) * C) return;
+    const size_t c = k / N, i = k % N;
+    AQ0[k] = AQ[c * 4 * N + 4 * i];
+}
+
+// E (C x C) = (E + E^T)/2 + shift I, written as the right-hand side identity B for the inverse as well.
+__global__ void symmetrise_shift(int C, double shift, double* E, double* B)
+{
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (a >= C or a > b) return;
+    const double value = 0.5 * (E[size_t(b) * C + a] + E[size_t(a) * C + b]) + (a == b ? shift : 0.0);
+    E[size_t(b) * C + a] = E[size_t(a) * C + b] = value;
+    B[size_t(b) * C + a] = B[size_t(a) * C + b] = a == b ? 1.0 : 0.0;
+}
+
+// y_i = D_i t_i (D: per-atom 4x4 inverse blocks, row-major).
+__global__ void block_apply(int N, const double* D, const double* t, double* y)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    const double* d = D + size_t(i) * 16;
+    const double* v = t + size_t(i) * 4;
+    for (int r = 0; r < 4; ++r) y[4 * size_t(i) + r] = d[4 * r] * v[0] + d[4 * r + 1] * v[1] + d[4 * r + 2] * v[2] + d[4 * r + 3] * v[3];
+}
+
+// out = keep * (y + [u_i, 0, 0, 0]) (u may be null).
+__global__ void finish_preconditioner(int N, const double* keep, const double* y, const double* u, double* out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    for (int r = 0; r < 4; ++r) {
+        double value = y[4 * size_t(i) + r];
+        if (r == 0 and u) value += u[i];
+        out[4 * size_t(i) + r] = keep[4 * size_t(i) + r] * value;
+    }
+}
+
 } // namespace
 } // namespace vq_cuda
 
@@ -237,8 +324,23 @@ struct MACEVQCuda::DeviceData : CudaBackbone {
     LSCElectrostaticsContext context;
     // Last energy evaluation.
     std::array<double, 3> external_field{}, total_field{};
-    std::vector<double> warm_dp;
-    std::vector<int> warm_types;
+    VQWarmHistory warm;
+    // Preconditioner: per-atom inverse blocks (device "vq_jacobi"), J_ii, and the cached coarse space
+    // (device "vq_coarse_Q" N x C, "vq_coarse_AQ" 4N x C, "vq_coarse_Einv" C x C).
+    std::array<double, 16> self_block{};
+    bool coarse_valid = false, coarse_ready = false;
+    int coarse_uses = 0, coarse_C = 0;
+    std::vector<int> coarse_types;
+    std::vector<double> coarse_keep;
+    std::array<double, 9> coarse_cell{};
+    std::string coarse_preconditioner, coarse_mode;
+    bool coarse_slab = false;
+    int coarse_waves = 0;
+    cusolverDnHandle_t solver = nullptr;
+    ~DeviceData()
+    {
+        if (solver) cusolverDnDestroy(solver);
+    }
 };
 
 MACEVQCuda::MACEVQCuda(const std::string& filename, const std::string& selected_precision)
@@ -332,8 +434,7 @@ void MACEVQCuda::set_vq_inputs(std::span<const int> mask, double charge)
 
 void MACEVQCuda::reset_vq_warm_start()
 {
-    device->warm_dp.clear();
-    device->warm_types.clear();
+    device->warm.clear();
 }
 
 void MACEVQCuda::set_vq_warm_start(std::span<const double> dp, std::span<const int> types)
@@ -342,8 +443,7 @@ void MACEVQCuda::set_vq_warm_start(std::span<const double> dp, std::span<const i
         throw std::invalid_argument("MACEVQCuda: set_vq_warm_start: expected 4 coefficients per atom");
     for (double value : dp)
         if (not finite_value(value)) throw std::invalid_argument("MACEVQCuda: set_vq_warm_start: expected finite values");
-    device->warm_dp.assign(dp.begin(), dp.end());
-    device->warm_types.assign(types.begin(), types.end());
+    device->warm.reset(std::vector<double>(dp.begin(), dp.end()), std::vector<int>(types.begin(), types.end()));
 }
 
 void MACEVQCuda::geometry(std::span<const int> types, std::span<const int> senders, std::span<const int> receivers,
@@ -577,6 +677,276 @@ void MACEVQCuda::coulomb_host(const std::vector<double>& v, std::vector<double>&
     }
 }
 
+namespace {
+void check_solver(cusolverStatus_t status, const char* what)
+{
+    if (status != CUSOLVER_STATUS_SUCCESS)
+        throw std::runtime_error(std::string("MACEVQCuda: cuSOLVER failed to ") + what + " (status " + std::to_string(int(status)) + ")");
+}
+
+// The `count` shortest nonzero reciprocal-lattice vectors of cell (rows = lattice vectors), one of each +-k pair,
+// growing the search radius until enough fit (as mace-tools' plane_wave_kvectors).
+std::vector<double> plane_wave_vectors(const std::array<double, 9>& cell, int count)
+{
+    std::vector<double> out;
+    if (count <= 0) return out;
+    const double* a = cell.data();
+    const double det = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) + a[2] * (a[3] * a[7] - a[4] * a[6]);
+    // Reciprocal vectors b_i (rows) with a_i . b_j = 2 pi delta_ij.
+    std::array<double, 9> b{};
+    const double s = 2.0 * M_PI / det;
+    b[0] = s * (a[4] * a[8] - a[5] * a[7]);
+    b[1] = s * (a[5] * a[6] - a[3] * a[8]);
+    b[2] = s * (a[3] * a[7] - a[4] * a[6]);
+    b[3] = s * (a[2] * a[7] - a[1] * a[8]);
+    b[4] = s * (a[0] * a[8] - a[2] * a[6]);
+    b[5] = s * (a[1] * a[6] - a[0] * a[7]);
+    b[6] = s * (a[1] * a[5] - a[2] * a[4]);
+    b[7] = s * (a[2] * a[3] - a[0] * a[5]);
+    b[8] = s * (a[0] * a[4] - a[1] * a[3]);
+    double lengths[3];
+    for (int d = 0; d < 3; ++d) lengths[d] = std::sqrt(a[3 * d] * a[3 * d] + a[3 * d + 1] * a[3 * d + 1] + a[3 * d + 2] * a[3 * d + 2]);
+    double radius = 1.5 * std::cbrt(3.0 * 2 * count * std::pow(2 * M_PI, 3) / (4 * M_PI * std::abs(det)));
+    while (true) {
+        int n[3];
+        for (int d = 0; d < 3; ++d) n[d] = int(std::ceil(radius * lengths[d] / (2 * M_PI)));
+        std::vector<std::pair<double, std::array<double, 3>>> found;
+        for (int i = -n[0]; i <= n[0]; ++i)
+            for (int j = -n[1]; j <= n[1]; ++j)
+                for (int k = -n[2]; k <= n[2]; ++k) {
+                    const int first = i != 0 ? i : (j != 0 ? j : k);
+                    if (first <= 0) continue;  // half space, no k = 0
+                    std::array<double, 3> v;
+                    for (int d = 0; d < 3; ++d) v[d] = i * b[d] + j * b[3 + d] + k * b[6 + d];
+                    const double norm = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                    if (norm <= radius) found.push_back({norm, v});
+                }
+        if (int(found.size()) >= count) {
+            std::stable_sort(found.begin(), found.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+            for (int c = 0; c < count; ++c) out.insert(out.end(), found[c].second.begin(), found[c].second.end());
+            return out;
+        }
+        radius *= 1.5;
+    }
+}
+
+// Inverse of a symmetric positive definite 4x4 (row-major) by Gauss-Jordan with partial pivoting.
+std::array<double, 16> inverse4(std::array<double, 16> a)
+{
+    std::array<double, 16> inv{};
+    for (int r = 0; r < 4; ++r) inv[5 * r] = 1.0;
+    for (int c = 0; c < 4; ++c) {
+        int pivot = c;
+        for (int r = c + 1; r < 4; ++r)
+            if (std::abs(a[4 * r + c]) > std::abs(a[4 * pivot + c])) pivot = r;
+        if (pivot != c)
+            for (int k = 0; k < 4; ++k) {
+                std::swap(a[4 * c + k], a[4 * pivot + k]);
+                std::swap(inv[4 * c + k], inv[4 * pivot + k]);
+            }
+        const double p = a[5 * c];
+        if (not (std::abs(p) > 0)) throw std::runtime_error("MACEVQCuda: singular block in the Jacobi preconditioner");
+        for (int k = 0; k < 4; ++k) {
+            a[4 * c + k] /= p;
+            inv[4 * c + k] /= p;
+        }
+        for (int r = 0; r < 4; ++r) {
+            if (r == c) continue;
+            const double f = a[4 * r + c];
+            for (int k = 0; k < 4; ++k) {
+                a[4 * r + k] -= f * a[4 * c + k];
+                inv[4 * r + k] -= f * inv[4 * c + k];
+            }
+        }
+    }
+    return inv;
+}
+} // namespace
+
+bool MACEVQCuda::prepare_preconditioner(const std::vector<double>& keep, const std::array<double, 9>& cell)
+{
+    auto& d = *device;
+    if (cg_preconditioner == "none") return false;
+    if (cg_preconditioner != "block_jacobi" and cg_preconditioner != "two_level")
+        throw std::invalid_argument("MACEVQCuda: cg_preconditioner must be 'none', 'block_jacobi' or 'two_level'");
+    if (cg_coarse_waves < 1 or cg_coarse_rebuild_every < 1)
+        throw std::invalid_argument("MACEVQCuda: cg_coarse_waves and cg_coarse_rebuild_every must be >= 1");
+    const int N = num_nodes;
+    const size_t nn = N;
+    if (N == 0) return false;
+    const bool rebuild = not d.coarse_valid or d.coarse_uses >= cg_coarse_rebuild_every or d.coarse_types != d.types
+        or d.coarse_keep != keep or d.coarse_cell != cell or d.coarse_preconditioner != cg_preconditioner
+        or d.coarse_waves != cg_coarse_waves or d.coarse_mode != d.mode or d.coarse_slab != d.slab;
+    if (rebuild) build_coarse_space(keep, cell);
+    ++d.coarse_uses;
+    // Per-atom inverse blocks of K (J_ii + F_i) K + (1 - K) for this solve's hardness.
+    std::vector<double> blocks(nn * 16);
+    for (int i = 0; i < N; ++i) {
+        std::array<double, 16> a;
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) {
+                const double kr = keep[4 * i + r], kc = keep[4 * i + c];
+                a[4 * r + c] = kr * (hardness[16 * size_t(i) + 4 * r + c] + d.self_block[4 * r + c]) * kc + (r == c ? 1.0 - kr : 0.0);
+            }
+        const auto inv = inverse4(a);
+        std::copy(inv.begin(), inv.end(), blocks.begin() + 16 * size_t(i));
+    }
+    auto D = d.buffer<double>("vq_jacobi", nn * 16);
+    check(cudaMemcpyAsync(D, blocks.data(), blocks.size() * sizeof(double), cudaMemcpyHostToDevice, d.stream),
+          "upload Jacobi blocks");
+    return true;
+}
+
+void MACEVQCuda::build_coarse_space(const std::vector<double>& keep, const std::array<double, 9>& cell)
+{
+    auto& d = *device;
+    const int N = num_nodes;
+    const size_t nn = N, m = nn * 4;
+    const auto stream = d.stream;
+    d.coarse_valid = false;
+    d.coarse_ready = false;
+    d.coarse_C = 0;
+    coarse_columns = 0;
+    // J_ii: the on-site Coulomb block, the same for every atom of a periodic cell (probe atom 0).
+    {
+        auto probe = d.buffer<double>("vq_probe", m);
+        auto column = d.buffer<double>("vq_probe_out", m);
+        for (int c = 0; c < 4; ++c) {
+            check(cudaMemsetAsync(probe, 0, m * sizeof(double), stream), "clear probe");
+            const double one = 1.0;
+            check(cudaMemcpyAsync(probe + c, &one, sizeof(double), cudaMemcpyHostToDevice, stream), "set probe");
+            coulomb_device(probe, column);
+            double out[4];
+            check(cudaMemcpyAsync(out, column, 4 * sizeof(double), cudaMemcpyDeviceToHost, stream), "read probe");
+            check(cudaStreamSynchronize(stream), "complete probe");
+            for (int r = 0; r < 4; ++r) d.self_block[4 * r + c] = out[r];
+        }
+        for (int r = 0; r < 4; ++r)
+            for (int c = r + 1; c < 4; ++c)
+                d.self_block[4 * r + c] = d.self_block[4 * c + r] = 0.5 * (d.self_block[4 * r + c] + d.self_block[4 * c + r]);
+    }
+    d.coarse_types = d.types;
+    d.coarse_keep = keep;
+    d.coarse_cell = cell;
+    d.coarse_preconditioner = cg_preconditioner;
+    d.coarse_waves = cg_coarse_waves;
+    d.coarse_mode = d.mode;
+    d.coarse_slab = d.slab;
+    d.coarse_uses = 0;
+    d.coarse_valid = true;
+    ++coarse_builds;
+    // Plane waves need a periodic cell (pbc T T T, or a slab with its 3D reciprocal sum); clusters: block Jacobi.
+    if (cg_preconditioner != "two_level" or d.mode == "realspace" or not (d.volume > 0)) return;
+    int n_free = 0;
+    for (int i = 0; i < N; ++i) n_free += keep[4 * i] > 0;
+    // C = 2 waves + 1 columns: at most the free monopoles and within the CUDA grid limit of the column kernels.
+    const int waves = std::max(0, std::min({cg_coarse_waves, (n_free - 1) / 2, 32767}));
+    if (n_free == 0) return;  // no free monopole: block Jacobi alone
+    const int C = 2 * waves + 1;
+    const auto k = plane_wave_vectors(cell, waves);
+    auto kd = d.buffer<double>("vq_coarse_k", std::max<size_t>(1, k.size()));
+    auto keep_device = d.buffer<double>("vq_coarse_keep", m);
+    if (not k.empty()) check(cudaMemcpyAsync(kd, k.data(), k.size() * sizeof(double), cudaMemcpyHostToDevice, stream), "upload coarse k");
+    check(cudaMemcpyAsync(keep_device, keep.data(), m * sizeof(double), cudaMemcpyHostToDevice, stream), "upload coarse keep");
+    auto Q = d.buffer<double>("vq_coarse_Q", nn * C);
+    auto AQ = d.buffer<double>("vq_coarse_AQ", m * C);
+    vq_cuda::coarse_patterns<<<dim3((N + 255) / 256, C), 256, 0, stream>>>(N, std::max(waves, 1), kd,
+        d.working<double>("positions"), keep_device, Q);
+    vq_cuda::normalise_columns<<<C, 256, 0, stream>>>(N, Q);
+    check(cudaGetLastError(), "build coarse patterns");
+    // A Q column by column (A = K (J + F) K without the slab term: preconditioner only).
+    auto v = d.buffer<double>("vq_coarse_v", m), kv = d.buffer<double>("vq_coarse_kv", m), jv = d.buffer<double>("vq_coarse_jv", m);
+    const auto F = d.working<double>("vq_hardness");
+    for (int c = 0; c < C; ++c) {
+        vq_cuda::expand_monopoles<<<(N + 255) / 256, 256, 0, stream>>>(N, Q + size_t(c) * nn, v);
+        vq_cuda::mask_vector<<<(m + 255) / 256, 256, 0, stream>>>(m, keep_device, v, kv);
+        coulomb_device(kv, jv);
+        vq_cuda::hardness_apply<<<(N + 127) / 128, 128, 0, stream>>>(N, keep_device, F, kv, jv, AQ + size_t(c) * m);
+    }
+    check(cudaGetLastError(), "build A Q");
+    // E = Q^T (A Q)_monopoles, symmetrised; E^+ from its eigendecomposition, keeping eigenvalues above 1e-6 of the
+    // largest. Plane waves that coincide on the free atoms (small or crystalline cells: e.g. 29 patterns of rank 21 on
+    // a 30-atom slab) make E singular; a shifted Cholesky inverse then amplifies rounding by ~1e8 and the
+    // preconditioner loses positive definiteness. Dropping those directions only removes redundant coarse modes.
+    auto AQ0 = d.buffer<double>("vq_coarse_AQ0", nn * C);
+    vq_cuda::monopole_rows<<<(nn * C + 255) / 256, 256, 0, stream>>>(N, C, AQ, AQ0);
+    auto E = d.buffer<double>("vq_coarse_E", size_t(C) * C), Einv = d.buffer<double>("vq_coarse_Einv", size_t(C) * C);
+    auto scaled = d.buffer<double>("vq_coarse_scaled", size_t(C) * C);
+    const double one = 1.0, zero = 0.0;
+    check(cublasDgemm(d.blas, CUBLAS_OP_T, CUBLAS_OP_N, C, C, N, &one, Q, N, AQ0, N, &zero, E, C), "form E");
+    vq_cuda::symmetrise_shift<<<dim3((C + 255) / 256, C), 256, 0, stream>>>(C, 0.0, E, Einv);
+    check(cudaGetLastError(), "symmetrise E");
+    if (not d.solver) {
+        check_solver(cusolverDnCreate(&d.solver), "create a handle");
+    }
+    check_solver(cusolverDnSetStream(d.solver, stream), "set the stream");
+    auto eigenvalues = d.buffer<double>("vq_coarse_eigenvalues", C);
+    int work = 0;
+    check_solver(cusolverDnDsyevd_bufferSize(d.solver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, C, E, C,
+                                             eigenvalues, &work), "size the eigendecomposition");
+    auto workspace = d.buffer<double>("vq_coarse_work", std::max(1, work));
+    auto info = d.buffer<int>("vq_coarse_info", 1);
+    check_solver(cusolverDnDsyevd(d.solver, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_LOWER, C, E, C, eigenvalues,
+                                  workspace, work, info), "eigendecompose E");
+    int status = 0;
+    std::vector<double> lambda(C);
+    check(cudaMemcpyAsync(&status, info, sizeof(int), cudaMemcpyDeviceToHost, stream), "read eigendecomposition status");
+    check(cudaMemcpyAsync(lambda.data(), eigenvalues, C * sizeof(double), cudaMemcpyDeviceToHost, stream), "read eigenvalues");
+    check(cudaStreamSynchronize(stream), "complete eigendecomposition");
+    if (status != 0 or not (lambda[C - 1] > 0)) return;  // no usable coarse space: block Jacobi alone
+    int rank = 0;
+    for (double& value : lambda) {
+        const bool kept = value > 1e-6 * lambda[C - 1];
+        rank += kept;
+        value = kept ? 1.0 / value : 0.0;
+    }
+    check(cudaMemcpyAsync(eigenvalues, lambda.data(), C * sizeof(double), cudaMemcpyHostToDevice, stream), "upload inverse eigenvalues");
+    // E^+ = V diag(1/lambda) V^T (V in E, column-major).
+    check(cublasDdgmm(d.blas, CUBLAS_SIDE_RIGHT, C, C, E, C, eigenvalues, 1, scaled, C), "scale eigenvectors");
+    check(cublasDgemm(d.blas, CUBLAS_OP_N, CUBLAS_OP_T, C, C, C, &one, scaled, C, E, C, &zero, Einv, C), "form E^+");
+    check(cudaStreamSynchronize(stream), "complete E^+");
+    d.coarse_C = C;
+    d.coarse_ready = true;
+    coarse_columns = rank;
+}
+
+void MACEVQCuda::apply_preconditioner(const std::vector<double>& r, std::vector<double>& z)
+{
+    auto& d = *device;
+    const int N = num_nodes, C = d.coarse_C;
+    const size_t nn = N, m = nn * 4;
+    const auto stream = d.stream;
+    z.resize(m);
+    auto rd = d.buffer<double>("vq_pc_r", m), y = d.buffer<double>("vq_pc_y", m), out = d.buffer<double>("vq_pc_out", m);
+    const auto keep_device = d.working<double>("vq_solve_keep");
+    const auto D = d.working<double>("vq_jacobi");
+    check(cudaMemcpyAsync(rd, r.data(), m * sizeof(double), cudaMemcpyHostToDevice, stream), "upload preconditioner input");
+    if (not d.coarse_ready) {
+        vq_cuda::block_apply<<<(N + 255) / 256, 256, 0, stream>>>(N, D, rd, y);
+        vq_cuda::finish_preconditioner<<<(N + 255) / 256, 256, 0, stream>>>(N, keep_device, y, nullptr, out);
+    } else {
+        // P r = W^T D^-1 W r + Q E^-1 Q^T r, W = I - A Q E^-1 Q^T (Q has monopole entries only).
+        const auto Q = d.working<double>("vq_coarse_Q"), AQ = d.working<double>("vq_coarse_AQ");
+        const auto Einv = d.working<double>("vq_coarse_Einv");
+        auto g = d.buffer<double>("vq_pc_g", C), a = d.buffer<double>("vq_pc_a", C), h = d.buffer<double>("vq_pc_h", C);
+        auto bb = d.buffer<double>("vq_pc_b", C), t = d.buffer<double>("vq_pc_t", m), u = d.buffer<double>("vq_pc_u", nn);
+        const double one = 1.0, zero = 0.0, minus = -1.0;
+        check(cublasDgemv(d.blas, CUBLAS_OP_T, N, C, &one, Q, N, rd, 4, &zero, g, 1), "Q^T r");
+        check(cublasDgemv(d.blas, CUBLAS_OP_N, C, C, &one, Einv, C, g, 1, &zero, a, 1), "E^-1 Q^T r");
+        check(cudaMemcpyAsync(t, rd, m * sizeof(double), cudaMemcpyDeviceToDevice, stream), "copy r");
+        check(cublasDgemv(d.blas, CUBLAS_OP_N, int(m), C, &minus, AQ, int(m), a, 1, &one, t, 1), "W r");
+        vq_cuda::block_apply<<<(N + 255) / 256, 256, 0, stream>>>(N, D, t, y);
+        check(cublasDgemv(d.blas, CUBLAS_OP_T, int(m), C, &one, AQ, int(m), y, 1, &zero, h, 1), "(A Q)^T y");
+        check(cublasDgemv(d.blas, CUBLAS_OP_N, C, C, &one, Einv, C, h, 1, &zero, bb, 1), "E^-1 (A Q)^T y");
+        check(cublasDaxpy(d.blas, C, &minus, bb, 1, a, 1), "a - b");
+        check(cublasDgemv(d.blas, CUBLAS_OP_N, N, C, &one, Q, N, a, 1, &zero, u, 1), "Q (a - b)");
+        vq_cuda::finish_preconditioner<<<(N + 255) / 256, 256, 0, stream>>>(N, keep_device, y, u, out);
+    }
+    check(cudaGetLastError(), "apply the preconditioner");
+    check(cudaMemcpyAsync(z.data(), out, m * sizeof(double), cudaMemcpyDeviceToHost, stream), "read preconditioner output");
+    check(cudaStreamSynchronize(stream), "complete the preconditioner");
+}
+
 std::vector<double> MACEVQCuda::coulomb_apply(std::span<const double> v, const std::array<double, 9>& cell,
     const std::array<bool, 3>& pbc, const std::string& pbc_handling)
 {
@@ -661,14 +1031,34 @@ void MACEVQCuda::compute_energy(std::span<const int> types, std::span<const int>
                 }
             }
         };
+        {
+            std::vector<double> signature(keep.begin(), keep.end());
+            signature.push_back(t);
+            signature.insert(signature.end(), external_field.begin(), external_field.end());
+            d.warm.set_problem(std::move(signature));
+        }
         std::vector<double> dp;
-        if (cg_warm_start and d.warm_dp.size() == m and d.warm_types == d.types) dp = d.warm_dp;
-        else dp.assign(m, 0.0);
-        const auto solve = vq_projected_cg(apply, b, e, keep, t, dp, cg_tol, cg_max_iter);
+        if (not (cg_warm_start and d.warm.guess(d.types, cg_extrapolation_order, m, dp))) dp.assign(m, 0.0);
+        VQSolveResult solve;
+        if (prepare_preconditioner(keep, cell)) {
+            const auto guess = dp;
+            try {
+                solve = vq_projected_pcg(apply, [&](const std::vector<double>& r, std::vector<double>& z) { apply_preconditioner(r, z); },
+                                         b, e, keep, t, dp, cg_tol, cg_max_iter);
+            } catch (const std::runtime_error&) {
+                // Breakdown of the preconditioned recurrence (preconditioner not positive definite on this
+                // problem, e.g. an indefinite hardness block): solve again without it and rebuild next time.
+                d.coarse_valid = false;
+                ++preconditioner_fallbacks;
+                dp = guess;
+                solve = vq_projected_cg(apply, b, e, keep, t, dp, cg_tol, cg_max_iter);
+            }
+        } else {
+            solve = vq_projected_cg(apply, b, e, keep, t, dp, cg_tol, cg_max_iter);
+        }
         for (double value : dp)
             if (not finite_value(value)) throw std::invalid_argument("MACEVQCuda: delta_density: nonfinite solution");
-        d.warm_dp = dp;
-        d.warm_types = d.types;
+        d.warm.push(dp, d.types, cg_extrapolation_order, d.positions);
         cg_iterations = solve.iterations;
         cg_residual = solve.relative_residual;
         vq_mu = solve.mu;
@@ -895,6 +1285,7 @@ void MACEVQCuda::set_electrostatics_hook(LSCCudaElectrostaticsHook hook)
     check(cudaStreamSynchronize(device->stream), "finish previous electrostatics backend");
     device->electrostatics_hook = std::move(hook);
     device->mesh.reset();
+    device->coarse_valid = false;  // the operator changed: rebuild the preconditioner
     clear_energy_results();
 }
 

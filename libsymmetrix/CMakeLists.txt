@@ -103,7 +103,7 @@ if(SYMMETRIX_KOKKOS)
         find_package(CUDAToolkit REQUIRED)
         target_sources(symmetrix PRIVATE source/mace_polar_cuda.cpp source/mace_lsc_cuda.cpp source/mace_lsc_cuda_mesh.cpp source/mace_lsc_cuda_partition_mesh.cpp source/mace_vq_cuda.cpp)
         set_source_files_properties(source/mace_polar_cuda.cpp source/mace_lsc_cuda.cpp source/mace_lsc_cuda_mesh.cpp source/mace_lsc_cuda_partition_mesh.cpp source/mace_vq_cuda.cpp PROPERTIES COMPILE_OPTIONS --expt-relaxed-constexpr)
-        target_link_libraries(symmetrix PRIVATE CUDA::cublas CUDA::cufft)
+        target_link_libraries(symmetrix PRIVATE CUDA::cublas CUDA::cufft CUDA::cusolver)
     endif()
 endif()
 

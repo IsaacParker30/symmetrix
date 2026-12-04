@@ -70,6 +70,9 @@ public:
     double cg_tol = 1e-6;       // stop at |P r| <= cg_tol |P b| (projected residual; P removes the constraint direction)
     int cg_max_iter = 2000;
     bool cg_warm_start = true;  // start from the previous dp when the species list is unchanged
+    // Warm start from the history of solves: < 0 the previous dp; k >= 0 Kolafa's ASPC predictor of order k over
+    // the last k + 2 solutions (mace_vq_solver.hpp VQWarmHistory).
+    int cg_extrapolation_order = -1;
     void reset_vq_warm_start();
     // Warm start for the next solve: dp (4 per atom) used if the next species list equals types (e.g. dp carried
     // across a reordering of the atoms, as the LAMMPS pair does by atom tag). Ignored if cg_warm_start is false.

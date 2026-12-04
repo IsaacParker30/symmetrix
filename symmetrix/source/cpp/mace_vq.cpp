@@ -168,6 +168,8 @@ void bind_mace_vq(py::module_& m)
         .def_readwrite("cg_tol", &MACEVQ::cg_tol, "Stop at |P r| <= cg_tol |P b| (default 1e-6).")
         .def_readwrite("cg_max_iter", &MACEVQ::cg_max_iter)
         .def_readwrite("cg_warm_start", &MACEVQ::cg_warm_start)
+        .def_readwrite("cg_extrapolation_order", &MACEVQ::cg_extrapolation_order,
+                       "Warm start: < 0 the previous dp; k >= 0 Kolafa ASPC of order k over the last k + 2 solves.")
         .def("compute_energy", [](MACEVQ& self, py::array node_types, py::array edge_index, py::array edge_vectors,
                                   py::array positions, py::array cell, py::array pbc, const std::string& pbc_handling,
                                   const std::array<double, 3>& external_field) {
@@ -362,6 +364,14 @@ void bind_mace_vq(py::module_& m)
         .def_readwrite("cg_tol", &MACEVQCuda::cg_tol)
         .def_readwrite("cg_max_iter", &MACEVQCuda::cg_max_iter)
         .def_readwrite("cg_warm_start", &MACEVQCuda::cg_warm_start)
+        .def_readwrite("cg_extrapolation_order", &MACEVQCuda::cg_extrapolation_order)
+        .def_readwrite("cg_preconditioner", &MACEVQCuda::cg_preconditioner,
+                       "'none', 'block_jacobi' or 'two_level' (coarse plane-wave correction).")
+        .def_readwrite("cg_coarse_waves", &MACEVQCuda::cg_coarse_waves)
+        .def_readwrite("cg_coarse_rebuild_every", &MACEVQCuda::cg_coarse_rebuild_every)
+        .def_readonly("coarse_builds", &MACEVQCuda::coarse_builds)
+        .def_readonly("coarse_columns", &MACEVQCuda::coarse_columns)
+        .def_readonly("preconditioner_fallbacks", &MACEVQCuda::preconditioner_fallbacks)
         .def("compute_energy", [](MACEVQCuda& self, py::array node_types, py::array edge_index, py::array edge_vectors,
                                   py::array positions, py::array cell, py::array pbc, const std::string& pbc_handling,
                                   const std::array<double, 3>& external_field) {

@@ -29,8 +29,14 @@ class MACEVQ(Calculator):
     external_field: 3 floats or None
         Uniform field (V/A). None: ``atoms.info["external_field"]``, else zero.
     cg_tol, cg_max_iter, warm_start:
-        Projected conjugate gradient: stop at |P r| <= cg_tol |P b|; warm start from the previous dp when the species
-        list is unchanged.
+        Projected conjugate gradient: stop at |P r| <= cg_tol |P b|; warm start from earlier solutions when the species
+        list is unchanged (kept across reset(); call evaluator.reset_vq_warm_start() to drop it).
+    cg_extrapolation_order: int
+        Warm start: -1 the previous solution; k >= 0 Kolafa's ASPC predictor of order k over the last k + 2 solutions.
+    cg_preconditioner, cg_coarse_waves, cg_coarse_rebuild_every:
+        CUDA only: 'none', 'block_jacobi' or 'two_level' (default; block Jacobi plus a plane-wave coarse correction
+        over cg_coarse_waves reciprocal vectors on the free monopoles, rebuilt every cg_coarse_rebuild_every solves).
+        Clusters use block Jacobi. The CPU evaluator has no preconditioner (None or 'none').
 
     Results: energy, free_energy, forces, stress (periodic cells and slabs), charges, dipole, energies, and
     ``fermi_level`` (eV; NaN when no monopole is free), ``density_coefficients`` and ``delta_density`` ([N, 4],
@@ -44,7 +50,8 @@ class MACEVQ(Calculator):
 
     def __init__(self, model_file, device="cuda", dtype=None, electrostatics="auto", mesh_spacing=0.7,
                  mesh_order=8, external_field=None, total_charge=None, fixed_charge_mask_key="fixed_charge_mask",
-                 cg_tol=1e-6, cg_max_iter=2000, warm_start=True, **kwargs):
+                 cg_tol=1e-6, cg_max_iter=2000, warm_start=True, cg_extrapolation_order=2, cg_preconditioner=None,
+                 cg_coarse_waves=200, cg_coarse_rebuild_every=50, **kwargs):
         super().__init__(**kwargs)
         if device not in ("cpu", "cuda"):
             raise ValueError("device must be 'cpu' or 'cuda'")
@@ -75,6 +82,17 @@ class MACEVQ(Calculator):
         evaluator.cg_tol = float(cg_tol)
         evaluator.cg_max_iter = int(cg_max_iter)
         evaluator.cg_warm_start = bool(warm_start)
+        evaluator.cg_extrapolation_order = int(cg_extrapolation_order)
+        if cg_preconditioner is None:
+            cg_preconditioner = "none" if device == "cpu" else "two_level"
+        if cg_preconditioner not in ("none", "block_jacobi", "two_level"):
+            raise ValueError("cg_preconditioner must be 'none', 'block_jacobi' or 'two_level'")
+        if device == "cpu" and cg_preconditioner != "none":
+            raise ValueError("the CPU evaluator has no preconditioner; use cg_preconditioner='none'")
+        if device == "cuda":
+            evaluator.cg_preconditioner = cg_preconditioner
+            evaluator.cg_coarse_waves = int(cg_coarse_waves)
+            evaluator.cg_coarse_rebuild_every = int(cg_coarse_rebuild_every)
         self.evaluator = evaluator
         self._device, self._dtype = device, dtype
         self._electrostatics = electrostatics

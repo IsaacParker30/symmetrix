@@ -13,6 +13,7 @@ PairStyle(symmetrix/mace/vq/cuda,PairSymmetrixMACEVQ<true>);
 #else
 #ifndef LMP_PAIR_SYMMETRIX_MACE_VQ_H
 #define LMP_PAIR_SYMMETRIX_MACE_VQ_H
+#include "lmptype.h"
 #include "pair.h"
 #include <array>
 #include <memory>
@@ -49,6 +50,10 @@ template <bool CUDA> class PairSymmetrixMACEVQ : public Pair {
   double cg_tol = 1e-6;
   int cg_max_iter = 2000;
   bool warm_start = true;
+  int extrapolation_order = 2;              // cg_extrapolation_order keyword (ASPC order; -1 previous dp)
+  std::string preconditioner;               // cg_preconditioner keyword ("" = default for the style)
+  int coarse_waves = 200, coarse_rebuild_every = 50;
+  std::vector<tagint> last_tags;            // atom order of the last solve
   std::vector<std::string> fixed_elements;  // fixed_charge_elements keyword
   std::string fixed_property;               // fixed_charge_property keyword (i_name of fix property/atom)
   std::vector<int> species, fixed_type;     // per LAMMPS type: model species index, frozen monopole (0/1)

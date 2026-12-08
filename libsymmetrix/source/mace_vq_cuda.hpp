@@ -83,6 +83,10 @@ public:
     // breaks down, the solve is repeated without the preconditioner (preconditioner_fallbacks).
     std::string cg_preconditioner = "none";
     int cg_coarse_waves = 200;
+    // Store the coarse space Q, A Q in float32 for the preconditioner applies (built and E^+ in float64; the
+    // gemvs accumulate in double). The preconditioner stays symmetric positive semidefinite because the same
+    // stored Q, A Q enter W and W^T; only the iteration count can change, not the converged solution.
+    bool cg_coarse_float32 = true;
     int cg_coarse_rebuild_every = 1000;
     size_t coarse_builds = 0;
     int coarse_columns = 0;  // rank of the last coarse space (0: block Jacobi alone)

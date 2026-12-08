@@ -368,6 +368,7 @@ void bind_mace_vq(py::module_& m)
         .def_readwrite("cg_preconditioner", &MACEVQCuda::cg_preconditioner,
                        "'none', 'block_jacobi' or 'two_level' (coarse plane-wave correction).")
         .def_readwrite("cg_coarse_waves", &MACEVQCuda::cg_coarse_waves)
+        .def_readwrite("cg_coarse_float32", &MACEVQCuda::cg_coarse_float32)
         .def_readwrite("cg_coarse_rebuild_every", &MACEVQCuda::cg_coarse_rebuild_every)
         .def_readonly("coarse_builds", &MACEVQCuda::coarse_builds)
         .def_readonly("coarse_columns", &MACEVQCuda::coarse_columns)

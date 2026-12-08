@@ -308,6 +308,43 @@ __global__ void finish_preconditioner(int N, const double* keep, const double* y
     }
 }
 
+// Float32 coarse space (cg_coarse_float32): conversion and gemvs with a float matrix, double vectors, double
+// accumulation. M is column-major rows x C.
+__global__ void to_float(size_t n, const double* in, float* out)
+{
+    const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k < n) out[k] = float(in[k]);
+}
+
+// out[c] = sum_i M[i, c] x[i * stride]; one block per column, deterministic block reduction.
+__global__ void gemv_t_f32(int rows, const float* M, const double* x, int stride, double* out)
+{
+    using Reduce = cub::BlockReduce<double, 256>;
+    __shared__ typename Reduce::TempStorage storage;
+    const float* column = M + size_t(blockIdx.x) * rows;
+    double sum = 0.0;
+    for (int i = threadIdx.x; i < rows; i += blockDim.x) sum += double(column[i]) * x[size_t(i) * stride];
+    sum = Reduce(storage).Sum(sum);
+    if (threadIdx.x == 0) out[blockIdx.x] = sum;
+}
+
+// out[i] = (y ? y[i] : 0) + alpha sum_c M[i, c] a[c]. Block (32, 8): 32 rows (coalesced in each column), the 8
+// threads of a row split the columns, then a fixed-order shared-memory sum (deterministic).
+constexpr int kGemvRows = 32, kGemvSplit = 8;
+__global__ void gemv_n_f32(int rows, int C, const float* M, const double* a, double alpha, const double* y, double* out)
+{
+    __shared__ double partial[kGemvSplit][kGemvRows];
+    const int i = blockIdx.x * kGemvRows + threadIdx.x;
+    double sum = 0.0;
+    if (i < rows)
+        for (int c = threadIdx.y; c < C; c += kGemvSplit) sum += double(M[i + size_t(c) * rows]) * a[c];
+    partial[threadIdx.y][threadIdx.x] = sum;
+    __syncthreads();
+    if (threadIdx.y != 0 or i >= rows) return;
+    for (int g = 1; g < kGemvSplit; ++g) sum += partial[g][threadIdx.x];
+    out[i] = (y ? y[i] : 0.0) + alpha * sum;
+}
+
 } // namespace
 } // namespace vq_cuda
 
@@ -973,6 +1010,13 @@ void MACEVQCuda::build_coarse_space(const std::vector<double>& keep, const std::
     // E^+ = V diag(1/lambda) V^T (V in E, column-major).
     check(cublasDdgmm(d.blas, CUBLAS_SIDE_RIGHT, C, C, E, C, eigenvalues, 1, scaled, C), "scale eigenvectors");
     check(cublasDgemm(d.blas, CUBLAS_OP_N, CUBLAS_OP_T, C, C, C, &one, scaled, C, E, C, &zero, Einv, C), "form E^+");
+    {
+        auto Qf = d.buffer<float>("vq_coarse_Qf", nn * C);
+        auto AQf = d.buffer<float>("vq_coarse_AQf", m * C);
+        vq_cuda::to_float<<<(nn * C + 255) / 256, 256, 0, stream>>>(nn * C, Q, Qf);
+        vq_cuda::to_float<<<(m * C + 255) / 256, 256, 0, stream>>>(m * C, AQ, AQf);
+        check(cudaGetLastError(), "convert the coarse space to float32");
+    }
     check(cudaStreamSynchronize(stream), "complete E^+");
     d.coarse_C = C;
     d.coarse_ready = true;
@@ -1000,6 +1044,18 @@ void MACEVQCuda::apply_preconditioner(const std::vector<double>& r, std::vector<
         auto g = d.buffer<double>("vq_pc_g", C), a = d.buffer<double>("vq_pc_a", C), h = d.buffer<double>("vq_pc_h", C);
         auto bb = d.buffer<double>("vq_pc_b", C), t = d.buffer<double>("vq_pc_t", m), u = d.buffer<double>("vq_pc_u", nn);
         const double one = 1.0, zero = 0.0, minus = -1.0;
+        if (cg_coarse_float32) {
+            // The same products with the float32 copies (bandwidth-bound: half the bytes).
+            const auto Qf = d.working<float>("vq_coarse_Qf"), AQf = d.working<float>("vq_coarse_AQf");
+            vq_cuda::gemv_t_f32<<<C, 256, 0, stream>>>(N, Qf, rd, 4, g);
+            check(cublasDgemv(d.blas, CUBLAS_OP_N, C, C, &one, Einv, C, g, 1, &zero, a, 1), "E^-1 Q^T r");
+            vq_cuda::gemv_n_f32<<<(int(m) + vq_cuda::kGemvRows - 1) / vq_cuda::kGemvRows, dim3(vq_cuda::kGemvRows, vq_cuda::kGemvSplit), 0, stream>>>(int(m), C, AQf, a, -1.0, rd, t);
+            vq_cuda::block_apply<<<(N + 255) / 256, 256, 0, stream>>>(N, D, t, y);
+            vq_cuda::gemv_t_f32<<<C, 256, 0, stream>>>(int(m), AQf, y, 1, h);
+            check(cublasDgemv(d.blas, CUBLAS_OP_N, C, C, &one, Einv, C, h, 1, &zero, bb, 1), "E^-1 (A Q)^T y");
+            check(cublasDaxpy(d.blas, C, &minus, bb, 1, a, 1), "a - b");
+            vq_cuda::gemv_n_f32<<<(N + vq_cuda::kGemvRows - 1) / vq_cuda::kGemvRows, dim3(vq_cuda::kGemvRows, vq_cuda::kGemvSplit), 0, stream>>>(N, C, Qf, a, 1.0, nullptr, u);
+        } else {
         check(cublasDgemv(d.blas, CUBLAS_OP_T, N, C, &one, Q, N, rd, 4, &zero, g, 1), "Q^T r");
         check(cublasDgemv(d.blas, CUBLAS_OP_N, C, C, &one, Einv, C, g, 1, &zero, a, 1), "E^-1 Q^T r");
         check(cudaMemcpyAsync(t, rd, m * sizeof(double), cudaMemcpyDeviceToDevice, stream), "copy r");
@@ -1009,6 +1065,7 @@ void MACEVQCuda::apply_preconditioner(const std::vector<double>& r, std::vector<
         check(cublasDgemv(d.blas, CUBLAS_OP_N, C, C, &one, Einv, C, h, 1, &zero, bb, 1), "E^-1 (A Q)^T y");
         check(cublasDaxpy(d.blas, C, &minus, bb, 1, a, 1), "a - b");
         check(cublasDgemv(d.blas, CUBLAS_OP_N, N, C, &one, Q, N, a, 1, &zero, u, 1), "Q (a - b)");
+        }
         vq_cuda::finish_preconditioner<<<(N + 255) / 256, 256, 0, stream>>>(N, keep_device, y, u, out);
     }
     check(cudaGetLastError(), "apply the preconditioner");

@@ -144,7 +144,10 @@ void PairSymmetrixMACEVQCudaKokkos::compute(int eflag, int vflag)
   Kokkos::fence();
   const DeviceGraph graph{device_types.data(), device_senders.data(), device_receivers.data(),
                           device_vectors.data(), edges};
+  // solve() writes density_output on the host: bring any device copy (fix property/atom/kk) there first.
+  if (density_output) atomKK->sync(Host, DVECTOR_MASK);
   solve(&graph);
+  if (density_output) atomKK->modified(Host, DVECTOR_MASK);
   try {
     const double *forces = gpu->forces_device();
     const bool update_q = atom->q_flag;

@@ -31,6 +31,8 @@ Syntax
   GPU neural mode is FP32. The CPU style uses float64.
 * ``field Ex Ey Ez`` supplies the model's external-field vector in eV/(e Angstrom).
   Its energy convention follows the original LSC calculator: plus field dot dipole.
+* ``density_output yes/no`` (default no): every step, write each atom's density coefficients (charge and
+  atomic dipole) into per-atom values that ``dump custom`` can output. See "Output" below.
 * One element symbol must be supplied for every LAMMPS atom type.
 
 Examples
@@ -43,6 +45,18 @@ Examples
    pair_coeff * * water-stage2-energy.json H O
    compute mu all pair symmetrix/mace/lsc/cuda
    thermo_style custom step pe temp press c_mu[1] c_mu[2] c_mu[3]
+
+Total dipole in the thermo output, per-atom charges and atomic dipoles in a binary dump (see "Output" below):
+
+.. code-block:: LAMMPS
+
+   fix rho all property/atom d_p00 d_p1m1 d_p10 d_p11
+   pair_style symmetrix/mace/lsc/cuda mesh 0.7 density_output yes
+   pair_coeff * * model.json H O
+   compute mu all pair symmetrix/mace/lsc/cuda
+   thermo_style custom step time temp pe etotal press pzz c_mu[1] c_mu[2] c_mu[3]
+   dump d1 all custom 100 traj.bin id type x y z d_p00 d_p1m1 d_p10 d_p11
+   dump_modify d1 sort id colname d_p00 p00 colname d_p1m1 p1m1 colname d_p10 p10 colname d_p11 p11
 
 Description
 """""""""""
@@ -58,9 +72,61 @@ Energy and global virial are returned directly. Per-atom energies sum to the
 total energy. With ``atom_style charge``, predicted partial charges are written
 to the atom ``q`` array; they are model outputs, not independent dynamical
 variables. Do not add another Coulomb or kspace contribution to this potential.
-The three additional ``compute pair`` values are Cartesian total dipole in
-e Angstrom. Its polarization branch uses unwrapped formal-charge coordinates
-and physical neighbor image vectors for charge transfers.
+See "Output" below for the total dipole and the per-atom charges and atomic
+dipoles.
+
+Output
+""""""
+
+**Total dipole** (every step, through ``compute ID all pair <pair style name>``,
+e.g. ``symmetrix/mace/lsc/cuda``; with ``-sf kk`` the same line works):
+``c_ID[1]``, ``c_ID[2]``, ``c_ID[3]`` are the x, y, z components in e Angstrom.
+They are the formal-charge dipole (unwrapped positions), the charge-transfer
+dipole (physical neighbor image vectors) and the atomic dipoles. Do not use
+``compute dipole``: it sees only ``q``. LSC models have no Fermi level.
+
+**Per-atom density coefficients** (``density_output yes``). Each atom carries
+a charge and an atomic dipole, the coefficients of l = 0 and l = 1 (real
+spherical harmonics) in the model's density basis. They are written every step
+into these per-atom values, which must be defined first (otherwise the run
+stops with an error naming the line to add):
+
+.. code-block:: LAMMPS
+
+   fix rho all property/atom d_p00 d_p1m1 d_p10 d_p11
+
+.. list-table::
+   :header-rows: 1
+
+   * - Per-atom value
+     - l, m
+     - Quantity
+     - Units
+   * - ``d_p00``
+     - 0, 0
+     - charge (equal to ``q``)
+     - e
+   * - ``d_p1m1``
+     - 1, -1
+     - atomic dipole, y component
+     - e Angstrom
+   * - ``d_p10``
+     - 1, 0
+     - atomic dipole, z component
+     - e Angstrom
+   * - ``d_p11``
+     - 1, 1
+     - atomic dipole, x component
+     - e Angstrom
+
+The names follow ``p{l}{m}``; LAMMPS names cannot contain ``-``, so m = -1 is
+written ``m1``. Use them in ``dump custom`` like any per-atom value. A dump
+file name ending in ``.bin`` writes a binary dump (read it back with
+``tools/binary2txt``); ``dump_modify colname d_p00 p00`` renames a column in
+the header of text and binary dumps. Atom-style variables can use them directly
+(e.g. ``variable dz atom d_p10``). Without ``density_output yes`` nothing is
+written and there is no extra cost. With several MPI processes each process
+writes its own atoms.
 
 Restrictions
 """"""""""""

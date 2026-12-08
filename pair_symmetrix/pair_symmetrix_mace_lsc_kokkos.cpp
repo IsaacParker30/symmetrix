@@ -200,6 +200,13 @@ void PairSymmetrixMACELSCCudaKokkos::compute(int eflag, int vflag)
       for (int d = 0; d < 6; ++d) virial[d] += gpu->virial[d];
     for (int d = 0; d < 3; ++d) pvector[d] = gpu->dipole[d];
     atomKK->modified(execution_space, F_MASK | (update_q ? Q_MASK : 0));
+    if (density_output) {
+      // Host write in node order (ilist); node_indices maps node -> local atom.
+      const auto atom_of_node = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), node_indices);
+      atomKK->sync(Host, DVECTOR_MASK);
+      write_density_output(owned_density().data(), nodes, atom_of_node.data());
+      atomKK->modified(Host, DVECTOR_MASK);
+    }
     if (eflag_atom) {
       node_eatom.modify<LMPDeviceType>();
       node_eatom.sync_host();

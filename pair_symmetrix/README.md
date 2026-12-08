@@ -254,6 +254,22 @@ stress is not supported. `atom_style charge` receives predicted partial charges.
 `compute pair` components are the total dipole in e Angstrom, using unwrapped
 formal-charge coordinates and physical charge-transfer vectors.
 
+Per-atom charges and atomic dipoles (the density coefficients p00, p1m1, p10,
+p11 = q, d_y, d_z, d_x) can be dumped with the `density_output yes` keyword:
+
+```lammps
+fix rho all property/atom d_p00 d_p1m1 d_p10 d_p11
+pair_style symmetrix/mace/lsc/cuda mesh 0.7 density_output yes
+dump d1 all custom 100 traj.bin id type x y z d_p00 d_p1m1 d_p10 d_p11
+dump_modify d1 sort id colname d_p00 p00 colname d_p1m1 p1m1 colname d_p10 p10 colname d_p11 p11
+```
+
+See the "Output" section of [pair_symmetrix_mace_lsc.rst](pair_symmetrix_mace_lsc.rst).
+VariationalQuadratic (VQ) models (`symmetrix/mace/vq`) have the same keyword,
+plus the Fermi level as the 4th `compute pair` value; see
+[the VQ guide](../tools/vq/README.md) and
+[pair_symmetrix_mace_vq.rst](pair_symmetrix_mace_vq.rst).
+
 The detailed development walkthrough, tested Rusty build setup and commands are
 in [the LSC test guide](../symmetrix/test/lsc/README.md). Pair command syntax is
 also documented in [pair_symmetrix_mace_lsc.rst](pair_symmetrix_mace_lsc.rst).

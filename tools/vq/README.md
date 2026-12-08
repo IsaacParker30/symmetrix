@@ -51,6 +51,45 @@ preconditioner). One MPI process; `boundary p p f` for slabs. In a KOKKOS build,
 `-k on g 1 -sf kk -pk kokkos newton on neigh half` selects `symmetrix/mace/vq/cuda/kk`, which builds the graph on
 the GPU from the KOKKOS neighbor list (same keywords and results; about 1.4x faster at 10k atoms and above).
 
+### Outputs: total dipole, Fermi level, per-atom charges and atomic dipoles
+
+```
+fix rho all property/atom d_p00 d_p1m1 d_p10 d_p11 d_dp00 d_dp1m1 d_dp10 d_dp11
+pair_style symmetrix/mace/vq/cuda mesh 0.7 total_charge 0 fixed_charge_elements H O density_output yes
+pair_coeff * * model.vq.json Cu H O
+compute vq all pair symmetrix/mace/vq/cuda
+thermo_style custom step time temp pe etotal press pzz c_vq[1] c_vq[2] c_vq[3] c_vq[4]
+dump d1 all custom 100 traj.bin id type x y z d_p00 d_p1m1 d_p10 d_p11
+dump_modify d1 sort id colname d_p00 p00 colname d_p1m1 p1m1 colname d_p10 p10 colname d_p11 p11
+```
+
+Whole system, every step, from `compute ID all pair <pair style name>` (use in thermo, variables, `fix ave/time`):
+
+| value | quantity | units |
+|---|---|---|
+| `c_ID[1]` `c_ID[2]` `c_ID[3]` | total dipole x, y, z: sum of q_i r_i (unwrapped positions) + atomic dipoles | e A |
+| `c_ID[4]` | Fermi level (NaN when no monopole is free) | eV |
+| `c_ID[5]` | conjugate gradient iterations of the last charge solve | |
+
+Per atom, with `density_output yes`: the density coefficients p{l}{m} (l = 0 charge, l = 1 atomic dipole, real
+spherical harmonics) written every step into `fix property/atom` values, which must be defined first:
+
+| per-atom value | l, m | quantity | units |
+|---|---|---|---|
+| `d_p00` | 0, 0 | charge (= `q`) | e |
+| `d_p1m1` | 1, -1 | atomic dipole, y | e A |
+| `d_p10` | 1, 0 | atomic dipole, z | e A |
+| `d_p11` | 1, 1 | atomic dipole, x | e A |
+| `d_dp00` ... `d_dp11` | | the same for `dp` (the solved part: `p00 - dp00` = formal charge, l = 1 equal) | |
+
+- LAMMPS names cannot contain `-`, so m = -1 is written `m1`. Define the `p` set, the `dp` set, or both.
+- A dump file name ending in `.bin` gives a binary dump (`tools/binary2txt` converts it); `dump_modify colname`
+  sets the column names in text and binary headers.
+- These are the same numbers as the ASE calculator's `density_coefficients` and `delta_density` (same order:
+  q, d_y, d_z, d_x).
+- Do not use LAMMPS `compute dipole` for the total dipole: it sees only `q`, not the atomic dipoles.
+- Without `density_output yes` nothing is written and nothing is computed in addition.
+
 ## 4. Performance (RTX 5090, FP32 network, mesh, cg_tol 1e-6)
 
 LAMMPS NVE MD, n x n x 1 copies of a 294-atom Cu/water cell, ms/step (8 to 19 CG iterations per step):

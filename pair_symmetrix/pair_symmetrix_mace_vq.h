@@ -68,6 +68,10 @@ template <bool CUDA> class PairSymmetrixMACEVQ : public Pair {
   std::vector<tagint> last_tags;            // atom order of the last solve
   std::vector<std::string> fixed_elements;  // fixed_charge_elements keyword
   std::string fixed_property;               // fixed_charge_property keyword (i_name of fix property/atom)
+  // density_output keyword: write p = p0 + dp and dp per atom into the fix property/atom doubles d_p00 d_p1m1
+  // d_p10 d_p11 and d_dp00 d_dp1m1 d_dp10 d_dp11 (whichever set is defined; custom indices, -1 when absent).
+  bool density_output = false;
+  std::array<int, 4> p_index{-1, -1, -1, -1}, dp_index{-1, -1, -1, -1};
   std::vector<int> species, fixed_type;     // per LAMMPS type: model species index, frozen monopole (0/1)
   std::vector<int> types, senders, receivers, mask;
   std::vector<double> positions, vectors, warm;

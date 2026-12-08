@@ -41,6 +41,8 @@ Syntax
   ``fixed_charge_property`` rebuilds every step). Clusters use block Jacobi. The preconditioner changes only the number of iterations, not the
   converged solution; if it breaks down, the solve is repeated without it.
   The CPU style has no preconditioner.
+* ``density_output yes/no`` (default no): every step, write each atom's density coefficients (charge and atomic
+  dipole) into per-atom values that ``dump custom`` can output. See "Output" below.
 * One element symbol must be supplied for every LAMMPS atom type.
 
 Examples
@@ -57,6 +59,20 @@ Examples
    compute vq all pair symmetrix/mace/vq/cuda
    thermo_style custom step pe temp press c_vq[1] c_vq[2] c_vq[3] c_vq[4] c_vq[5]
 
+Total dipole and Fermi level in the thermo output, per-atom charges and atomic dipoles in a binary dump
+(see "Output" below):
+
+.. code-block:: LAMMPS
+
+   fix rho all property/atom d_p00 d_p1m1 d_p10 d_p11 d_dp00 d_dp1m1 d_dp10 d_dp11
+   pair_style symmetrix/mace/vq/cuda mesh 0.7 total_charge 0 fixed_charge_elements H O density_output yes
+   pair_coeff * * model.vq.json Cu H O
+   compute vq all pair symmetrix/mace/vq/cuda
+   thermo_style custom step time temp pe etotal press pzz c_vq[1] c_vq[2] c_vq[3] c_vq[4]
+   dump d1 all custom 100 traj.bin id type x y z d_p00 d_p1m1 d_p10 d_p11 d_dp00 d_dp1m1 d_dp10 d_dp11
+   dump_modify d1 sort id colname d_p00 p00 colname d_p1m1 p1m1 colname d_p10 p10 colname d_p11 p11 &
+                          colname d_dp00 dp00 colname d_dp1m1 dp1m1 colname d_dp10 dp10 colname d_dp11 dp11
+
 Description
 """""""""""
 
@@ -72,13 +88,84 @@ be reached and the Fermi level is undefined (NaN).
 
 Energy and the global virial are returned directly; per-atom energies sum to the total energy. With
 ``atom_style charge``, the predicted partial charges are written to ``q``; they are model outputs, not independent
-variables. Do not add another Coulomb or kspace contribution. The five ``compute pair`` values are the Cartesian
-total dipole (e Angstrom, from unwrapped positions), the Fermi level (eV) and the number of conjugate gradient
-iterations of the last solve. The solve starts from the previous step's ``dp``, carried by atom ID across
-reneighboring and atom sorting.
+variables. Do not add another Coulomb or kspace contribution. The solve starts from the previous step's ``dp``,
+carried by atom ID across reneighboring and atom sorting.
 
 A slab uses ``boundary p p f`` (fixed, not shrink-wrapped, z): as MACE-SCF ``mixed_periodic`` the 3D reciprocal
 sum over the box is corrected by ``field_constant * M_z^2 / (2V)``, so the z box length is the cell height.
+
+Output
+""""""
+
+**Whole-system values** (every step, through ``compute ID all pair <pair style name>``; use them as ``c_ID[1]``
+... ``c_ID[5]`` in ``thermo_style custom``, variables or ``fix ave/time``):
+
+.. list-table::
+   :header-rows: 1
+
+   * - Value
+     - Quantity
+     - Units
+   * - ``c_ID[1]``, ``c_ID[2]``, ``c_ID[3]``
+     - total dipole x, y, z: sum of q_i r_i over the atoms (unwrapped positions) plus the atomic dipoles
+     - e Angstrom
+   * - ``c_ID[4]``
+     - Fermi level (the total-charge Lagrange multiplier plus the model's Fermi level offset); NaN when no
+       monopole is free to change
+     - eV
+   * - ``c_ID[5]``
+     - conjugate gradient iterations of the last charge solve
+     -
+
+The name given to ``compute pair`` must be the pair style name in use, e.g. ``symmetrix/mace/vq/cuda`` (with
+``-sf kk`` the same line works). Do not use ``compute dipole`` for the total dipole: it sees only ``q``, not the
+atomic dipoles.
+
+**Per-atom density coefficients** (``density_output yes``). Each atom carries a charge and an atomic dipole,
+the coefficients of l = 0 and l = 1 (real spherical harmonics) in the model's density basis. They are written
+every step into the per-atom values below, which must be defined first with ``fix property/atom`` (otherwise the
+run stops with an error naming the line to add):
+
+.. code-block:: LAMMPS
+
+   fix rho all property/atom d_p00 d_p1m1 d_p10 d_p11               # p = p0 + dp
+   fix rho all property/atom d_dp00 d_dp1m1 d_dp10 d_dp11           # dp only
+   fix rho all property/atom d_p00 d_p1m1 d_p10 d_p11 d_dp00 d_dp1m1 d_dp10 d_dp11   # both
+
+.. list-table::
+   :header-rows: 1
+
+   * - Per-atom value
+     - l, m
+     - Quantity
+     - Units
+   * - ``d_p00``
+     - 0, 0
+     - charge (equal to ``q``)
+     - e
+   * - ``d_p1m1``
+     - 1, -1
+     - atomic dipole, y component
+     - e Angstrom
+   * - ``d_p10``
+     - 1, 0
+     - atomic dipole, z component
+     - e Angstrom
+   * - ``d_p11``
+     - 1, 1
+     - atomic dipole, x component
+     - e Angstrom
+
+The names follow ``p{l}{m}``; LAMMPS names cannot contain ``-``, so m = -1 is written ``m1``. ``d_dp00`` ...
+``d_dp11`` hold ``dp``, the part found by the charge solve: ``p00 - dp00`` is the formal charge of the atom
+and the l = 1 values of ``p`` and ``dp`` are equal (the formal baseline has no dipoles). Define either set or
+both; each set must be complete.
+
+Use them in ``dump custom`` like any per-atom value. A dump file name ending in ``.bin`` writes a binary dump
+(read it back with ``tools/binary2txt``); ``dump_modify colname d_p00 p00`` renames a column in the header of
+text and binary dumps. Atom-style variables can use them directly (e.g. ``variable dz atom d_p10``), and through
+such a variable they reach ``compute reduce`` and ``fix ave/atom``.
+Without ``density_output yes`` nothing is written and there is no extra cost.
 
 Restrictions
 """"""""""""

@@ -35,6 +35,10 @@ const char *const atomic_symbols[] = {
     "Os", "Ir", "Pt", "Au", "Hg", "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th",
     "Pa", "U",  "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm", "Md", "No", "Lr", "Rf", "Db",
     "Sg", "Bh", "Hs", "Mt", "Ds", "Rg", "Cn", "Nh", "Fl", "Mc", "Lv", "Ts", "Og"};
+
+// p{l}{m} names of the four l <= 1 density coefficients, in the model's order q, d_y, d_z, d_x: real
+// spherical harmonics m = -1, 0, 1 are y, z, x. LAMMPS names allow no '-', so m = -1 is written m1.
+const char *const density_names[4] = {"p00", "p1m1", "p10", "p11"};
 }
 
 template <bool CUDA> PairSymmetrixMACELSC<CUDA>::PairSymmetrixMACELSC(LAMMPS *lmp) : Pair(lmp)
@@ -75,9 +79,15 @@ template <bool CUDA> void PairSymmetrixMACELSC<CUDA>::settings(int narg, char **
   field = {};
   mesh_spacing = 0;
   mesh_order = 8;
+  density_output = false;
   bool direct = false, mesh = false, order = false;
   for (int i = 0; i < narg; ++i) {
     if (strcmp(arg[i], "no_domain_decomposition") == 0) continue;
+    if (strcmp(arg[i], "density_output") == 0) {
+      if (i + 1 >= narg) error->all(FLERR, "LSC density_output requires yes or no");
+      density_output = utils::logical(FLERR, arg[++i], false, lmp);
+      continue;
+    }
     if (strcmp(arg[i], "direct") == 0) {
       direct = true;
     } else if (strcmp(arg[i], "mesh") == 0) {
@@ -202,7 +212,25 @@ template <bool CUDA> void PairSymmetrixMACELSC<CUDA>::init_style()
   } else {
     if (!cpu) error->all(FLERR, "LSC pair_coeff must be set before running");
   }
+  p_index.fill(-1);
+  if (density_output)
+    for (int k = 0; k < 4; ++k) {
+      int flag = -1, cols = -1;
+      p_index[k] = atom->find_custom(density_names[k], flag, cols);
+      if (p_index[k] < 0 || flag != 1 || cols != 0)
+        error->all(FLERR, "LSC density_output yes needs fix ID all property/atom d_p00 d_p1m1 d_p10 d_p11 "
+                          "(per-atom doubles; d_{} is missing or not a double vector)", density_names[k]);
+    }
   request_neighbor_list();
+}
+
+template <bool CUDA>
+void PairSymmetrixMACELSC<CUDA>::write_density_output(const double *rho, int nodes, const int *atom_of_node)
+{
+  for (int k = 0; k < 4; ++k) {
+    double *values = atom->dvector[p_index[k]];
+    for (int ii = 0; ii < nodes; ++ii) values[atom_of_node ? atom_of_node[ii] : ii] = rho[4 * size_t(ii) + k];
+  }
 }
 
 template <bool CUDA> void PairSymmetrixMACELSC<CUDA>::request_neighbor_list()
@@ -584,6 +612,16 @@ template <bool CUDA> void PairSymmetrixMACELSC<CUDA>::compute(int eflag, int vfl
     for (int d = 0; d < 3; ++d) atom->f[i][d] += (*force_values)[size_t(i) * 3 + d];
   const auto &model_dipole = CUDA ? gpu->dipole : cpu->dipole;
   for (int d = 0; d < 3; ++d) pvector[d] = model_dipole[d];
+  // CUDA: one charge download per step, shared by density_output and q (partial charges are p00).
+  std::vector<double> cuda_density;
+  if constexpr (CUDA)
+    if (density_output || (atom->q_flag && !eflag_atom)) cuda_density = owned_density();
+  if (density_output) {
+    if constexpr (CUDA)
+      write_density_output(cuda_density.data(), n);
+    else
+      write_density_output(cpu->density_coefficients.data(), n);
+  }
   // These are rank contributions; LAMMPS reduces energy, virial and pvector.
   if (eflag_global) eng_vdwl += total;
   if (vflag_global)
@@ -591,9 +629,7 @@ template <bool CUDA> void PairSymmetrixMACELSC<CUDA>::compute(int eflag, int vfl
   if (atom->q_flag && !eflag_atom) {
     // Updating q uses physical charge output and skips neural diagnostics.
     if constexpr (CUDA) {
-      auto output = gpu->download_charges(false);
-      const auto &charges = std::get<std::vector<double>>(output.at("partial_charges").values);
-      std::copy_n(charges.data(), n, atom->q);
+      for (int i = 0; i < n; ++i) atom->q[i] = cuda_density[size_t(i) * 4];
     } else {
       for (int i = 0; i < n; ++i) atom->q[i] = cpu->density_coefficients[size_t(i) * 4];
     }

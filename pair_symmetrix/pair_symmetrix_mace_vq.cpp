@@ -44,13 +44,47 @@ int atomic_number(const char *symbol)
 const char *const keywords[] = {"direct", "mesh", "order", "float32-mixed", "field", "total_charge", "cg_tol",
                                 "cg_max_iter", "warm_start", "fixed_charge_elements", "fixed_charge_property",
                                 "cg_extrapolation_order", "cg_preconditioner", "cg_coarse_waves",
-                                "cg_coarse_rebuild_every"};
+                                "cg_coarse_rebuild_every", "density_output"};
 
 bool is_keyword(const char *word)
 {
   for (const char *k : keywords)
     if (strcmp(word, k) == 0) return true;
   return false;
+}
+
+// p{l}{m} suffixes of the four l <= 1 density coefficients, in the model's order q, d_y, d_z, d_x: real
+// spherical harmonics m = -1, 0, 1 are y, z, x. LAMMPS names allow no '-', so m = -1 is written m1.
+const char *const density_suffixes[4] = {"00", "1m1", "10", "11"};
+
+// Indices of the custom per-atom doubles <prefix>00, <prefix>1m1, <prefix>10, <prefix>11 (fix property/atom
+// d_<prefix>00 ...): all four, or all -1 when none is defined. A partial set or a non-double property is an error.
+std::array<int, 4> find_density_properties(Atom *atom, Error *error, const std::string &prefix)
+{
+  std::array<int, 4> index{};
+  int found = 0;
+  for (int k = 0; k < 4; ++k) {
+    const std::string name = prefix + density_suffixes[k];
+    int flag = -1, cols = -1;
+    index[k] = atom->find_custom(name.c_str(), flag, cols);
+    if (index[k] < 0) continue;
+    if (flag != 1 || cols != 0)
+      error->all(FLERR, "symmetrix density_output: {} must be a per-atom double vector (d_{})", name, name);
+    ++found;
+  }
+  if (found != 0 && found != 4)
+    error->all(FLERR, "symmetrix density_output: define all four of d_{0}00 d_{0}1m1 d_{0}10 d_{0}11", prefix);
+  return index;
+}
+
+// rho: 4 values per owned atom (q, d_y, d_z, d_x), in LAMMPS local atom order.
+void write_density_properties(Atom *atom, const std::array<int, 4> &index, const double *rho, int n)
+{
+  if (index[0] < 0) return;
+  for (int k = 0; k < 4; ++k) {
+    double *values = atom->dvector[index[k]];
+    for (int i = 0; i < n; ++i) values[i] = rho[4 * size_t(i) + k];
+  }
 }
 }    // namespace
 
@@ -101,6 +135,7 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::settings(int narg, char **a
   coarse_rebuild_every = 1000;
   fixed_elements.clear();
   fixed_property.clear();
+  density_output = false;
   bool direct = false, mesh = false, order = false;
   for (int i = 0; i < narg; ++i) {
     auto need = [&](int count, const char *what) {
@@ -175,6 +210,9 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::settings(int narg, char **a
       fixed_property = arg[++i];
       if (fixed_property.rfind("i_", 0) != 0)
         error->all(FLERR, "symmetrix/mace/vq fixed_charge_property must name an integer property i_<name>");
+    } else if (strcmp(arg[i], "density_output") == 0) {
+      need(1, "yes or no");
+      density_output = utils::logical(FLERR, arg[++i], false, lmp);
     } else
       error->all(FLERR, "Unknown symmetrix/mace/vq keyword {}", arg[i]);
   }
@@ -284,6 +322,15 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::init_style()
     if (index < 0 || flag != 0 || cols != 0)
       error->all(FLERR, "symmetrix/mace/vq fixed_charge_property {} is not an integer per-atom property",
                  fixed_property);
+  }
+  p_index.fill(-1);
+  dp_index.fill(-1);
+  if (density_output) {
+    p_index = find_density_properties(atom, error, "p");
+    dp_index = find_density_properties(atom, error, "dp");
+    if (p_index[0] < 0 && dp_index[0] < 0)
+      error->all(FLERR, "symmetrix/mace/vq density_output yes needs fix ID all property/atom d_p00 d_p1m1 d_p10 "
+                        "d_p11 (p) and/or d_dp00 d_dp1m1 d_dp10 d_dp11 (dp)");
   }
   const bool fix_monopoles = CUDA ? gpu->fix_monopoles : cpu->fix_monopoles;
   if (fix_monopoles && fixed_elements.empty() && fixed_property.empty() && comm->me == 0)
@@ -420,6 +467,11 @@ template <bool CUDA> void PairSymmetrixMACEVQ<CUDA>::solve(const DeviceGraph *de
       for (int d = 0; d < 3; ++d) pvector[d] = model.dipole[d];
       pvector[3] = model.fermi_level;
       pvector[4] = model.cg_iterations;
+      // Host write; the KOKKOS style syncs and marks the custom vectors around solve().
+      if (density_output) {
+        write_density_properties(atom, p_index, model.density_coefficients.data(), n);
+        write_density_properties(atom, dp_index, model.delta_density.data(), n);
+      }
       // Store dp by tag (and the atom order) for the next step.
       if (warm_start) {
         last_tags.assign(atom->tag, atom->tag + n);

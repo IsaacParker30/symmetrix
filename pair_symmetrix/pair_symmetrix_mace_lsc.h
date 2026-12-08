@@ -67,6 +67,12 @@ template <bool CUDA> class PairSymmetrixMACELSC : public Pair {
   virtual void allocate();
   virtual void request_neighbor_list();
   void configure_electrostatics();
+  // density_output keyword: write the density coefficients per atom into the fix property/atom doubles
+  // d_p00 d_p1m1 d_p10 d_p11 (custom indices in p_index). rho holds 4 values per node (q, d_y, d_z, d_x);
+  // atom_of_node maps node -> local atom (nullptr: the same order).
+  bool density_output = false;
+  std::array<int, 4> p_index{-1, -1, -1, -1};
+  void write_density_output(const double *rho, int nodes, const int *atom_of_node = nullptr);
   std::unique_ptr<LSCDistributedMesh> distributed_mesh;
   std::unique_ptr<MACELSC> cpu;
   std::unique_ptr<MACELSCCuda> gpu;

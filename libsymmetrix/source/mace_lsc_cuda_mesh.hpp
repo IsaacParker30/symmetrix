@@ -21,6 +21,12 @@ public:
     size_t plan_generation=0;
     // Energy-only device entry point; neither host input copies nor readbacks.
     void evaluate_energy(const LSCCudaElectrostaticsInput&,double* energy,double* density_gradient);
+    // Density gradient (potential) only, for iterative solvers that apply the same operator many times at fixed
+    // positions and cell: no energy, no reductions, real-to-complex FFTs. The B-spline weights and the influence
+    // function are cached; the cache is reused while the cell, the electrostatics parameters, N, the positions
+    // pointer and geometry_version all match. The caller must change geometry_version whenever the positions
+    // behind input.positions change. Same values as evaluate_energy's density_gradient up to rounding.
+    void apply_potential(const LSCCudaElectrostaticsInput&,double* density_gradient,unsigned long long geometry_version);
     // Full positive gradients; output buffers are filled on input.stream.
     void evaluate(const LSCCudaElectrostaticsInput&,const LSCCudaElectrostaticsOutput&);
     LSCElectrostaticsResult evaluate(const MACELSC& model,std::span<const double> positions,

@@ -148,6 +148,68 @@ __global__ void gather(int N,Grid g,const cufftDoubleComplex* data,const int* ba
     self_terms[i]=correction;
 }
 __global__ void total_energy(const double* components,double* energy) {if(threadIdx.x==0)*energy=components[0]+components[1];}
+// apply_potential kernels: real grid, half spectrum, density gradient only.
+__global__ void spread_real(size_t work,Grid g,const double* rho,const int* base,const double* theta,double* data) {
+    size_t slot=blockIdx.x*blockDim.x+threadIdx.x;if(slot>=work)return;
+    int P=g.order,i=slot/(P*P),z=slot/P%P,y=slot%P;
+    double c=g.a0*rho[4*size_t(i)],m[3]={g.a1*rho[4*size_t(i)+3],g.a1*rho[4*size_t(i)+1],g.a1*rho[4*size_t(i)+2]},mu[3]={};
+    for(int d=0;d<3;++d)for(int a=0;a<3;++a)mu[d]+=g.J[3*d+a]*m[a];
+    const auto tx=theta+size_t(i)*9*P,ty=tx+3*P,tz=ty+3*P;
+    for(int x=0;x<P;++x) {
+        double value=c*tx[x]*ty[y]*tz[z]+mu[0]*tx[P+x]*ty[y]*tz[z]+mu[1]*tx[x]*ty[P+y]*tz[z]+mu[2]*tx[x]*ty[y]*tz[P+z];
+        atomicAdd(&data[index(g,base[3*i]+x,base[3*i+1]+y,base[3*i+2]+z)],value);
+    }
+}
+// The factor of convolve on the half spectrum (shape[0]/2+1) x shape[1] x shape[2]. factor(k) = factor(-k):
+// active_mode maps k and -k to the same canonical mode and the spline moduli are symmetric, so the real-to-complex
+// transform pair gives the same potential as the complex one. For even shape[d] the Nyquist plane
+// |n_d| = shape[d]/2 lies outside the cutoff: |k| <= kspace_cutoff implies |n_d| <= floor(kspace_cutoff L_d/2pi),
+// and lsc_mesh::geometry makes shape[d] >= 2 floor(kspace_cutoff L_d/2pi) + 1.
+__global__ void influence(int half_points,Grid g,const double* mod,double* factor) {
+    int slot=blockIdx.x*blockDim.x+threadIdx.x;if(slot>=half_points)return;
+    const int hx=g.shape[0]/2+1;
+    int ix=slot%hx,iy=slot/hx%g.shape[1],iz=slot/(hx*g.shape[1]);
+    int mode[3]={ix,iy,iz};for(int d=0;d<3;++d)if(2*mode[d]>g.shape[d])mode[d]-=g.shape[d];
+    double k[3]={};for(int a=0;a<3;++a)for(int d=0;d<3;++d)k[a]+=mode[d]*g.b[3*d+a];
+    double norm=k[0]*k[0]+k[1]*k[1]+k[2]*k[2];
+    bool active=active_mode(mode,g) && norm>0 && norm<=g.cutoff2;
+    factor[slot]=active?g.prefactor*exp(-g.sigma2*norm)/norm/(mod[ix]*mod[g.shape[0]+iy]*mod[g.shape[0]+g.shape[1]+iz]):0;
+}
+__global__ void multiply(int half_points,const double* factor,cufftDoubleComplex* data) {
+    int slot=blockIdx.x*blockDim.x+threadIdx.x;if(slot>=half_points)return;
+    const double f=factor[slot];data[slot].x*=f;data[slot].y*=f;
+}
+// One warp per atom: the lanes split the P^3 stencil points (consecutive lanes on consecutive x, so mostly
+// consecutive grid addresses), then a shuffle reduction. Outputs as gather's dr (q, grad, self correction).
+__global__ void gather_potential(int N,Grid g,const double* data,const int* base,const double* theta,
+    const double* rho,double* dr) {
+    const int i=int((size_t(blockIdx.x)*blockDim.x+threadIdx.x)/32),lane=threadIdx.x%32;
+    if(i>=N)return;  // uniform within a warp: the whole warp leaves together
+    const int P=g.order,P2=P*P,P3=P2*P;
+    const auto tx=theta+size_t(i)*9*P,ty=tx+3*P,tz=ty+3*P;
+    const int bx=base[3*i],by=base[3*i+1],bz=base[3*i+2];
+    double q=0,grad[3]={};
+    for(int t=lane;t<P3;t+=32) {
+        const int x=t%P,y=t/P%P,z=t/P2;
+        const double v=data[index(g,bx+x,by+y,bz+z)];
+        q+=tx[x]*ty[y]*tz[z]*v;grad[0]+=tx[P+x]*ty[y]*tz[z]*v;
+        grad[1]+=tx[x]*ty[P+y]*tz[z]*v;grad[2]+=tx[x]*ty[y]*tz[P+z]*v;
+    }
+    for(int offset=16;offset>0;offset>>=1) {
+        q+=__shfl_down_sync(0xffffffffu,q,offset);
+        for(int d=0;d<3;++d)grad[d]+=__shfl_down_sync(0xffffffffu,grad[d],offset);
+    }
+    if(lane)return;
+    dr[4*size_t(i)]=g.a0*q;constexpr int cart[3]={3,1,2};
+    for(int a=0;a<3;++a){double value=0;for(int d=0;d<3;++d)value+=g.a1*g.J[3*d+a]*grad[d];dr[4*size_t(i)+cart[a]]=value;}
+    if(!g.include_self)for(int a=0;a<4;++a)dr[4*size_t(i)+a]-=rho[4*size_t(i)+a]*g.self[a];
+}
+bool same_mesh_context(const LSCElectrostaticsContext& a,const LSCElectrostaticsContext& b) {
+    const auto& p=a.parameters;const auto& q=b.parameters;
+    return a.cell==b.cell && a.pbc==b.pbc && a.mode==b.mode && p.field_constant==q.field_constant
+        && p.kspace_cutoff==q.kspace_cutoff && p.sigma2==q.sigma2 && p.a==q.a
+        && p.reciprocal_self==q.reciprocal_self && p.include_self==q.include_self;
+}
 } // namespace
 
 struct LSCCudaMesh::Workspace {
@@ -159,12 +221,24 @@ struct LSCCudaMesh::Workspace {
     std::array<int,3> shape{};
     cufftHandle plan=0;
     std::map<std::string,Allocation> arrays;
+    // apply_potential: real-to-complex plan pair and the geometry cache (B-spline weights, influence function).
+    struct PotentialCache {
+        bool valid=false,weights=false;
+        LSCElectrostaticsContext context;
+        size_t num_nodes=0;
+        const double* positions=nullptr;
+        unsigned long long version=0;
+        Grid grid{};
+    } potential;
+    std::array<int,3> real_shape{};
+    cufftHandle plan_r2c=0,plan_c2r=0;
     explicit Workspace(int device):device_id(device){check(cudaStreamCreateWithFlags(&diagnostic_stream,cudaStreamNonBlocking),"create diagnostic stream");}
     void active(){check(cudaSetDevice(device_id),"select mesh device");}
     void wait(){if(used)check(cudaStreamSynchronize(last_stream),"finish previous mesh work");}
     void begin(cudaStream_t stream){active();if(used && stream!=last_stream)wait();last_stream=stream;used=true;}
     ~Workspace(){int old=-1;cudaGetDevice(&old);cudaSetDevice(device_id);
         if(used)cudaStreamSynchronize(last_stream);if(plan)cufftDestroy(plan);
+        if(plan_r2c)cufftDestroy(plan_r2c);if(plan_c2r)cufftDestroy(plan_c2r);
         for(auto& [name,a]:arrays)if(a.pointer)cudaFree(a.pointer);
         if(diagnostic_stream)cudaStreamDestroy(diagnostic_stream);if(old>=0)cudaSetDevice(old);}
     template<class T>T* buffer(const char* name,size_t count){auto& a=arrays[name];
@@ -174,6 +248,12 @@ struct LSCCudaMesh::Workspace {
         return static_cast<T*>(a.pointer);}
     void configure(const std::array<int,3>& dims){if(shape==dims && plan)return;wait();if(plan){fft_check(cufftDestroy(plan),"destroy FFT plan");plan=0;}
         fft_check(cufftPlan3d(&plan,dims[2],dims[1],dims[0],CUFFT_Z2Z),"create FFT plan");shape=dims;}
+    // x (dims[0]) is the fastest cuFFT axis, so the half spectrum is (dims[0]/2+1) x dims[1] x dims[2].
+    void configure_real(const std::array<int,3>& dims){if(real_shape==dims && plan_r2c && plan_c2r)return;wait();
+        if(plan_r2c){fft_check(cufftDestroy(plan_r2c),"destroy D2Z plan");plan_r2c=0;}
+        if(plan_c2r){fft_check(cufftDestroy(plan_c2r),"destroy Z2D plan");plan_c2r=0;}
+        fft_check(cufftPlan3d(&plan_r2c,dims[2],dims[1],dims[0],CUFFT_D2Z),"create D2Z plan");
+        fft_check(cufftPlan3d(&plan_c2r,dims[2],dims[1],dims[0],CUFFT_Z2D),"create Z2D plan");real_shape=dims;}
     void sum(const double* input,double* output,int count,cudaStream_t stream){if(!count){check(cudaMemsetAsync(output,0,sizeof(double),stream),"clear empty sum");return;}
         size_t bytes=0;check(cub::DeviceReduce::Sum(nullptr,bytes,input,output,count,stream),"size mesh reduction");
         auto temp=buffer<char>("reduce_temp",bytes);check(cub::DeviceReduce::Sum(temp,bytes,input,output,count,stream),"reduce mesh terms");}
@@ -220,6 +300,52 @@ void LSCCudaMesh::evaluate_impl(const LSCCudaElectrostaticsInput& input,double* 
     workspace->sum(terms,components,points,stream);workspace->sum(terms+points,components+1,N,stream);
     if(ds)for(int ab=0;ab<9;++ab)workspace->sum(strain_terms+size_t(ab)*stride,ds+ab,stride,stream);
     total_energy<<<1,32,0,stream>>>(components,energy);check(cudaGetLastError(),"assemble mesh energy");
+}
+void LSCCudaMesh::apply_potential(const LSCCudaElectrostaticsInput& input,double* dr,unsigned long long version){
+    lsc_mesh::require(input.num_nodes<=size_t(std::numeric_limits<int>::max()/100),"too many atoms");
+    lsc_mesh::require(!input.num_nodes || (input.positions && input.density && dr),"missing device buffers");
+    std::lock_guard<std::mutex> lock(workspace->mutex);
+    auto& w=*workspace;auto& c=w.potential;const auto stream=input.stream;
+    w.begin(stream);
+    // Geometry, grid parameters, FFT plans and influence function: once per cell / parameter set.
+    if(!c.valid || !same_mesh_context(c.context,input.context)) {
+        c.valid=false;c.weights=false;
+        auto g=lsc_mesh::geometry(input.context,spacing,order);
+        c.grid=grid_parameters(g,input.context.parameters,order);
+        w.configure_real(g.shape);
+        const int half=(g.shape[0]/2+1)*g.shape[1]*g.shape[2],moduli=g.shape[0]+g.shape[1]+g.shape[2];
+        auto mod=w.buffer<double>("potential_bsmod",moduli);
+        auto factor=w.buffer<double>("potential_influence",half);
+        spline_modulus<<<(moduli+127)/128,128,0,stream>>>(c.grid,mod);
+        influence<<<(half+127)/128,128,0,stream>>>(half,c.grid,mod,factor);
+        check(cudaGetLastError(),"launch mesh influence function");
+        c.context=input.context;c.valid=true;
+    }
+    const int N=int(input.num_nodes);
+    if(!N)return;
+    const Grid& p=c.grid;
+    auto theta=w.buffer<double>("potential_theta",size_t(N)*9*order);
+    auto base=w.buffer<int>("potential_base",size_t(N)*3);
+    // B-spline weights: once per geometry (positions pointer, their version, N; cell above).
+    if(!c.weights || c.num_nodes!=input.num_nodes || c.positions!=input.positions || c.version!=version) {
+        particles<<<(N+127)/128,128,0,stream>>>(N,p,input.positions,base,theta);
+        check(cudaGetLastError(),"launch mesh B-splines");
+        c.num_nodes=input.num_nodes;c.positions=input.positions;c.version=version;c.weights=true;
+    }
+    const int points=p.shape[0]*p.shape[1]*p.shape[2],half=(p.shape[0]/2+1)*p.shape[1]*p.shape[2];
+    auto real=w.buffer<double>("potential_grid",points);
+    auto spectrum=w.buffer<cufftDoubleComplex>("potential_spectrum",half);
+    const auto factor=w.buffer<double>("potential_influence",half);
+    check(cudaMemsetAsync(real,0,size_t(points)*sizeof(double),stream),"clear real mesh");
+    const size_t work=size_t(N)*order*order;
+    spread_real<<<(work+127)/128,128,0,stream>>>(work,p,input.density,base,theta,real);
+    fft_check(cufftSetStream(w.plan_r2c,stream),"set D2Z stream");
+    fft_check(cufftExecD2Z(w.plan_r2c,real,spectrum),"forward real FFT");
+    multiply<<<(half+127)/128,128,0,stream>>>(half,factor,spectrum);
+    fft_check(cufftSetStream(w.plan_c2r,stream),"set Z2D stream");
+    fft_check(cufftExecZ2D(w.plan_c2r,spectrum,real),"inverse real FFT");
+    gather_potential<<<(size_t(N)*32+127)/128,128,0,stream>>>(N,p,real,base,theta,input.density,dr);
+    check(cudaGetLastError(),"launch mesh potential kernels");
 }
 LSCMeshEnergyResult LSCCudaMesh::evaluate_energy(const MACELSC& model,std::span<const double> xyz,
     std::span<const double> rho,const std::array<double,9>& cell,const std::array<bool,3>& pbc,const std::string& mode){

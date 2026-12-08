@@ -322,6 +322,8 @@ struct MACEVQCuda::DeviceData : CudaBackbone {
         int edges = 0;
     } device_graph;
     std::shared_ptr<LSCCudaMesh> mesh;
+    // Bumped whenever device positions or the cell change: the mesh reuses its B-spline weights while it matches.
+    unsigned long long geometry_version = 0;
     // Electrostatics resolved for the last cell (prepare_electrostatics).
     std::string mode;
     bool slab = false, hooked = false;
@@ -550,6 +552,7 @@ void MACEVQCuda::compute_charges(std::span<const int> types, std::span<const int
         if (N) {
             check(cudaMemcpyAsync(x, positions.data(), positions.size_bytes(), cudaMemcpyHostToDevice, stream),
                   "upload positions");
+            ++d.geometry_version;
             vq_cuda::formal_density<<<(nn + 255) / 256, 256, 0, stream>>>(N, d.working<int>("node_types"), formal, p0);
             check(cudaGetLastError(), "launch formal density");
         }
@@ -632,6 +635,7 @@ void MACEVQCuda::prepare_electrostatics(const std::array<double, 9>& cell, const
         check(cudaStreamSynchronize(d.stream), "complete reciprocal vector upload");
     }
     d.context = electrostatics_context(cell, pbc, mode);
+    ++d.geometry_version;
 }
 
 void MACEVQCuda::coulomb_device(const double* v, double* out)
@@ -646,8 +650,8 @@ void MACEVQCuda::coulomb_device(const double* v, double* out)
     auto dx = d.buffer<double>("vq_operator_position_gradient", nn * 3);
     check(cudaMemsetAsync(out, 0, nn * 4 * sizeof(double), stream), "clear operator output");
     if (d.mesh) {
-        check(cudaMemsetAsync(energy, 0, sizeof(double), stream), "clear operator energy");
-        d.mesh->evaluate_energy({nn, positions, v, d.context, stream}, energy, out);
+        // Potential only, with the B-spline weights cached for this geometry (positions and cell fixed in a solve).
+        d.mesh->apply_potential({nn, positions, v, d.context, stream}, out, d.geometry_version);
     } else if (d.hooked) {
         auto ds = d.buffer<double>("vq_operator_strain", 9);
         check(cudaMemsetAsync(energy, 0, sizeof(double), stream), "clear operator energy");

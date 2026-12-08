@@ -87,6 +87,13 @@ public:
     // gemvs accumulate in double). The preconditioner stays symmetric positive semidefinite because the same
     // stored Q, A Q enter W and W^T; only the iteration count can change, not the converged solution.
     bool cg_coarse_float32 = true;
+    // Run the CG recurrence on the device (vectors stay on the GPU, one small status read per iteration);
+    // false: the host loop of mace_vq_solver.hpp with one operator upload/download per iteration. Below
+    // cg_device_loop_min_atoms the host loop is used anyway: with tiny vectors the device loop's ~15 kernel launches
+    // per iteration cost more than the host loop's copies (RTX 4090: 294 atoms 3.85 vs 4.00 ms/step, 1176 atoms
+    // 5.41 vs 5.32).
+    bool cg_device_loop = true;
+    int cg_device_loop_min_atoms = 1000;
     int cg_coarse_rebuild_every = 1000;
     size_t coarse_builds = 0;
     int coarse_columns = 0;  // rank of the last coarse space (0: block Jacobi alone)
@@ -166,4 +173,5 @@ private:
     bool prepare_preconditioner(const std::vector<double>& keep, const std::array<double, 9>& cell);
     void build_coarse_space(const std::vector<double>& keep, const std::array<double, 9>& cell);
     void apply_preconditioner(const std::vector<double>& r, std::vector<double>& z);
+    void apply_preconditioner_device(const double* r, double* out);
 };

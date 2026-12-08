@@ -1,6 +1,7 @@
 #include "mace_vq_cuda.hpp"
 #include "mace_lsc_cuda_mesh.hpp"
 #include "mace_vq_solver.hpp"
+#include "mace_vq_solver_device.cuh"
 
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
@@ -343,6 +344,28 @@ __global__ void gemv_n_f32(int rows, int C, const float* M, const double* a, dou
     if (threadIdx.y != 0 or i >= rows) return;
     for (int g = 1; g < kGemvSplit; ++g) sum += partial[g][threadIdx.x];
     out[i] = (y ? y[i] : 0.0) + alpha * sum;
+}
+
+// Slab term of the device CG operator: partials of M_z = sum_i (kv[4i] z_i + kv[4i+2]) (kv already masked), then
+// out += keep * (field_constant/V) M_z [z_i, 0, 1, 0] with M_z from the finished reduction (s->dot).
+__global__ void slab_moment_partial(int N, const double* kv, const double* x, double* partials)
+{
+    using Reduce = cub::BlockReduce<double, vq_device_solver::kThreads>;
+    __shared__ typename Reduce::TempStorage storage;
+    double sum = 0.0;
+    for (int i = blockIdx.x * vq_device_solver::kThreads + threadIdx.x; i < N; i += vq_device_solver::kBlocks * vq_device_solver::kThreads)
+        sum += kv[4 * size_t(i)] * x[3 * size_t(i) + 2] + kv[4 * size_t(i) + 2];
+    sum = Reduce(storage).Sum(sum);
+    if (threadIdx.x == 0) partials[blockIdx.x] = sum;
+}
+
+__global__ void slab_add(int N, const double* keep, const double* x, const vq_device_solver::Scalars* s, double factor, double* out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    const double k = factor * s->dot;
+    out[4 * size_t(i)] += keep[4 * size_t(i)] * k * x[3 * size_t(i) + 2];
+    out[4 * size_t(i) + 2] += keep[4 * size_t(i) + 2] * k;
 }
 
 } // namespace
@@ -1026,14 +1049,25 @@ void MACEVQCuda::build_coarse_space(const std::vector<double>& keep, const std::
 void MACEVQCuda::apply_preconditioner(const std::vector<double>& r, std::vector<double>& z)
 {
     auto& d = *device;
+    const size_t m = size_t(num_nodes) * 4;
+    z.resize(m);
+    auto rd = d.buffer<double>("vq_pc_r", m), out = d.buffer<double>("vq_pc_out", m);
+    check(cudaMemcpyAsync(rd, r.data(), m * sizeof(double), cudaMemcpyHostToDevice, d.stream), "upload preconditioner input");
+    apply_preconditioner_device(rd, out);
+    check(cudaMemcpyAsync(z.data(), out, m * sizeof(double), cudaMemcpyDeviceToHost, d.stream), "read preconditioner output");
+    check(cudaStreamSynchronize(d.stream), "complete the preconditioner");
+}
+
+// out = M rd on the device, no copies or syncs (rd, out: device vectors of 4N; out must not alias rd).
+void MACEVQCuda::apply_preconditioner_device(const double* rd, double* out)
+{
+    auto& d = *device;
     const int N = num_nodes, C = d.coarse_C;
     const size_t nn = N, m = nn * 4;
     const auto stream = d.stream;
-    z.resize(m);
-    auto rd = d.buffer<double>("vq_pc_r", m), y = d.buffer<double>("vq_pc_y", m), out = d.buffer<double>("vq_pc_out", m);
+    auto y = d.buffer<double>("vq_pc_y", m);
     const auto keep_device = d.working<double>("vq_solve_keep");
     const auto D = d.working<double>("vq_jacobi");
-    check(cudaMemcpyAsync(rd, r.data(), m * sizeof(double), cudaMemcpyHostToDevice, stream), "upload preconditioner input");
     if (not d.coarse_ready) {
         vq_cuda::block_apply<<<(N + 255) / 256, 256, 0, stream>>>(N, D, rd, y);
         vq_cuda::finish_preconditioner<<<(N + 255) / 256, 256, 0, stream>>>(N, keep_device, y, nullptr, out);
@@ -1069,8 +1103,6 @@ void MACEVQCuda::apply_preconditioner(const std::vector<double>& r, std::vector<
         vq_cuda::finish_preconditioner<<<(N + 255) / 256, 256, 0, stream>>>(N, keep_device, y, u, out);
     }
     check(cudaGetLastError(), "apply the preconditioner");
-    check(cudaMemcpyAsync(z.data(), out, m * sizeof(double), cudaMemcpyDeviceToHost, stream), "read preconditioner output");
-    check(cudaStreamSynchronize(stream), "complete the preconditioner");
 }
 
 std::vector<double> MACEVQCuda::coulomb_apply(std::span<const double> v, const std::array<double, 9>& cell,
@@ -1165,12 +1197,72 @@ void MACEVQCuda::compute_energy(std::span<const int> types, std::span<const int>
         }
         std::vector<double> dp;
         if (not (cg_warm_start and d.warm.guess(d.types, cg_extrapolation_order, m, dp))) dp.assign(m, 0.0);
+        // Device-resident CG (cg_device_loop): every vector stays on the GPU, one status read per iteration
+        // (mace_vq_solver_device.cuh). The host loops above/below remain for cg_device_loop = false.
+        const auto positions_device = d.working<double>("positions");
+        auto slab_partials = d.buffer<double>("vq_slab_partials", vq_device_solver::kBlocks);
+        auto slab_scalars = d.buffer<vq_device_solver::Scalars>("vq_slab_scalars", 1);
+        vq_device_solver::DeviceApply apply_device = [&](const double* v, double* out) {
+            vq_cuda::mask_vector<<<(m + 255) / 256, 256, 0, d.stream>>>(m, keep_device, v, kv_device);
+            coulomb_device(kv_device, jv_device);
+            vq_cuda::hardness_apply<<<(n + 127) / 128, 128, 0, d.stream>>>(n, keep_device, F_device, kv_device,
+                                                                         jv_device, out);
+            if (d.slab) {
+                // Slab term on kv (as the host apply): keep * (field_constant/V) M_z [z_i, 0, 1, 0].
+                vq_cuda::slab_moment_partial<<<vq_device_solver::kBlocks, vq_device_solver::kThreads, 0, d.stream>>>(
+                    n, kv_device, positions_device, slab_partials);
+                vq_device_solver::dot_finish<<<1, vq_device_solver::kThreads, 0, d.stream>>>(slab_partials, slab_scalars,
+                                                                                         vq_device_solver::STORE_DOT);
+                vq_cuda::slab_add<<<(n + 255) / 256, 256, 0, d.stream>>>(n, keep_device, positions_device, slab_scalars,
+                                                                       d.electrostatic.field_constant / d.volume, out);
+            }
+            check(cudaGetLastError(), "apply the solve operator");
+        };
+        // dp changes only on success, so a failed preconditioned solve leaves the guess for the fallback.
+        auto device_solve = [&](bool preconditioned) {
+            vq_device_solver::Buffers w{};
+            w.x = d.buffer<double>("vq_dcg_x", m);
+            w.b = d.buffer<double>("vq_dcg_b", m);
+            w.e = d.buffer<double>("vq_dcg_e", m);
+            w.r = d.buffer<double>("vq_dcg_r", m);
+            w.pr = d.buffer<double>("vq_dcg_pr", m);
+            w.z = d.buffer<double>("vq_dcg_z", m);
+            w.d = d.buffer<double>("vq_dcg_d", m);
+            w.q = d.buffer<double>("vq_dcg_q", m);
+            w.pb = d.buffer<double>("vq_dcg_pb", m);
+            w.me = d.buffer<double>("vq_dcg_me", m);
+            w.partials = d.buffer<double>("vq_dcg_partials", vq_device_solver::kBlocks);
+            w.scalars = d.buffer<vq_device_solver::Scalars>("vq_dcg_scalars", 1);
+            w.keep = keep_device;
+            if (m) {
+                check(cudaMemcpyAsync(w.x, dp.data(), m * sizeof(double), cudaMemcpyHostToDevice, d.stream), "upload CG guess");
+                check(cudaMemcpyAsync(w.b, b.data(), m * sizeof(double), cudaMemcpyHostToDevice, d.stream), "upload CG rhs");
+                check(cudaMemcpyAsync(w.e, e.data(), m * sizeof(double), cudaMemcpyHostToDevice, d.stream), "upload CG constraint");
+            }
+            vq_device_solver::DeviceApply precondition;
+            if (preconditioned) precondition = [&](const double* r, double* z) { apply_preconditioner_device(r, z); };
+            auto result = vq_device_solver::projected_pcg(apply_device, precondition, m, t, w, cg_tol, cg_max_iter, d.stream);
+            if (m) {
+                check(cudaMemcpyAsync(dp.data(), w.x, m * sizeof(double), cudaMemcpyDeviceToHost, d.stream), "read CG solution");
+                check(cudaStreamSynchronize(d.stream), "complete the CG solve");
+            }
+            return result;
+        };
+        const bool device_loop = cg_device_loop and n >= cg_device_loop_min_atoms;
+        auto solve_pcg = [&]() {
+            if (device_loop) return device_solve(true);
+            return vq_projected_pcg(apply, [&](const std::vector<double>& r, std::vector<double>& z) { apply_preconditioner(r, z); },
+                                    b, e, keep, t, dp, cg_tol, cg_max_iter);
+        };
+        auto solve_cg = [&]() {
+            if (device_loop) return device_solve(false);
+            return vq_projected_cg(apply, b, e, keep, t, dp, cg_tol, cg_max_iter);
+        };
         VQSolveResult solve;
         if (prepare_preconditioner(keep, cell)) {
             const auto guess = dp;
             try {
-                solve = vq_projected_pcg(apply, [&](const std::vector<double>& r, std::vector<double>& z) { apply_preconditioner(r, z); },
-                                         b, e, keep, t, dp, cg_tol, cg_max_iter);
+                solve = solve_pcg();
                 // Adaptive rebuild: two consecutive solves slower than 1.25 x the fastest since the build (+2) mean the
                 // coarse space has gone stale (atoms carrying free monopoles moved); rebuild before the next solve.
                 if (d.coarse_ready) {
@@ -1188,10 +1280,10 @@ void MACEVQCuda::compute_energy(std::span<const int> types, std::span<const int>
                 d.coarse_valid = false;
                 ++preconditioner_fallbacks;
                 dp = guess;
-                solve = vq_projected_cg(apply, b, e, keep, t, dp, cg_tol, cg_max_iter);
+                solve = solve_cg();
             }
         } else {
-            solve = vq_projected_cg(apply, b, e, keep, t, dp, cg_tol, cg_max_iter);
+            solve = solve_cg();
         }
         for (double value : dp)
             if (not finite_value(value)) throw std::invalid_argument("MACEVQCuda: delta_density: nonfinite solution");

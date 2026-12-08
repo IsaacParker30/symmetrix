@@ -99,6 +99,14 @@ LAMMPS NVE MD, n x n x 1 copies of a 294-atom Cu/water cell, ms/step (8 to 19 CG
 | `vq/cuda/kk` (device graph) | 5.6 | 8.6 | 25.6 | 75.8 |
 | `vq/cuda` (host graph) | 5.8 | 12.3 | 34.8 | 105.6 |
 
+The 5090 numbers above predate the solver speed-ups below. RTX 4090, `vq/cuda/kk`, same runs, before / after
+them (same CG iterations): 294 atoms 6.09 / 3.86, 2646 atoms 10.24 / 8.03, 10584 atoms 35.30 / 27.17, 29400 atoms
+108.63 / 81.57 ms/step; 10836-atom slab 43.9 / 32.1 ms/step. The speed-ups: a potential-only mesh operator for the
+CG iterations (cached B-spline weights and influence function, real-to-complex FFTs, warp-per-atom gather), float32
+storage of the two-level coarse space (`cg_coarse_float32`, accumulation in double), and the CG loop on the GPU
+(`cg_device_loop`, used from `cg_device_loop_min_atoms` = 1000 atoms; below that the host loop is faster). The three
+switches are attributes of the `MACEVQCuda` class, for testing; the defaults are used by ASE and LAMMPS.
+
 The CPU class is about 140 us/atom/step on 16 threads. On the systems of the mace-tools speed tests (same model,
 D3 off, 300 K Langevin, both codes at cg_tol 1e-6 with the two-level preconditioner and a Kolafa order-2 warm
 start), ms/step for 1536 / 3339 / 10836 atoms: mace-tools 35.9 / 47.8 / 108.9, Symmetrix ASE 13.4 / 21.0 / 56.1,

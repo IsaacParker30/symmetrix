@@ -406,6 +406,7 @@ struct MACEVQCuda::DeviceData : CudaBackbone {
     std::string coarse_preconditioner, coarse_mode;
     bool coarse_slab = false;
     int coarse_waves = 0;
+    bool coarse_float32 = false;  // float32 copies Qf, AQf made at the build
     cusolverDnHandle_t solver = nullptr;
     ~DeviceData()
     {
@@ -612,6 +613,8 @@ void MACEVQCuda::compute_charges(std::span<const int> types, std::span<const int
         if (N) {
             check(cudaMemcpyAsync(x, positions.data(), positions.size_bytes(), cudaMemcpyHostToDevice, stream),
                   "upload positions");
+            // Every write of the device positions must bump geometry_version: the mesh reuses its B-spline
+            // weights while (positions pointer, N, version, cell) match (LSCCudaMesh::apply_potential).
             ++d.geometry_version;
             vq_cuda::formal_density<<<(nn + 255) / 256, 256, 0, stream>>>(N, d.working<int>("node_types"), formal, p0);
             check(cudaGetLastError(), "launch formal density");
@@ -902,7 +905,8 @@ bool MACEVQCuda::prepare_preconditioner(const std::vector<double>& keep, const s
     }
     const bool rebuild = not d.coarse_valid or moved or d.coarse_uses >= cg_coarse_rebuild_every or d.coarse_types != d.types
         or d.coarse_keep != keep or cell_change > 0.02 * cell_size or d.coarse_preconditioner != cg_preconditioner
-        or d.coarse_waves != cg_coarse_waves or d.coarse_mode != d.mode or d.coarse_slab != d.slab;
+        or d.coarse_waves != cg_coarse_waves or d.coarse_mode != d.mode or d.coarse_slab != d.slab
+        or d.coarse_float32 != cg_coarse_float32;
     if (rebuild) build_coarse_space(keep, cell);
     ++d.coarse_uses;
     // Per-atom inverse blocks of K (J_ii + F_i) K + (1 - K) for this solve's hardness.
@@ -956,6 +960,7 @@ void MACEVQCuda::build_coarse_space(const std::vector<double>& keep, const std::
     d.coarse_cell = cell;
     d.coarse_preconditioner = cg_preconditioner;
     d.coarse_waves = cg_coarse_waves;
+    d.coarse_float32 = cg_coarse_float32;
     d.coarse_mode = d.mode;
     d.coarse_slab = d.slab;
     d.coarse_uses = 0;
@@ -1033,7 +1038,7 @@ void MACEVQCuda::build_coarse_space(const std::vector<double>& keep, const std::
     // E^+ = V diag(1/lambda) V^T (V in E, column-major).
     check(cublasDdgmm(d.blas, CUBLAS_SIDE_RIGHT, C, C, E, C, eigenvalues, 1, scaled, C), "scale eigenvectors");
     check(cublasDgemm(d.blas, CUBLAS_OP_N, CUBLAS_OP_T, C, C, C, &one, scaled, C, E, C, &zero, Einv, C), "form E^+");
-    {
+    if (cg_coarse_float32) {  // float32 copies only when they are used (changing the flag rebuilds)
         auto Qf = d.buffer<float>("vq_coarse_Qf", nn * C);
         auto AQf = d.buffer<float>("vq_coarse_AQf", m * C);
         vq_cuda::to_float<<<(nn * C + 255) / 256, 256, 0, stream>>>(nn * C, Q, Qf);

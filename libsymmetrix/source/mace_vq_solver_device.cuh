@@ -12,8 +12,9 @@
 // P r, z = M r - M e (e.M r)/(e.M e), d = z, rho = (P r).z; per iteration q = A d, alpha = rho / d.q, x += alpha d,
 // r -= alpha q (true residual every `refresh` iterations), stop when |P r| <= tol |P b|, beta = rho_new / rho.
 // Without a preconditioner z = P r and rho = z.z (vq_projected_cg). mu = e.r / n_e from the recurrence residual.
-// Breakdowns are reported one iteration later than on the host (at the next status read); the caller restores its
-// guess on an exception, so only the message timing differs.
+// d.Ad <= 0 is reported in the same iteration as on the host (after the update has been applied); r.Mr <= 0 one
+// iteration later, at the next status read (in the last allowed iteration it surfaces as "no convergence"). Both
+// are runtime_errors and the caller restores its guess, so only the message and its timing can differ.
 
 #include "mace_vq_solver.hpp"
 #include <cub/cub.cuh>

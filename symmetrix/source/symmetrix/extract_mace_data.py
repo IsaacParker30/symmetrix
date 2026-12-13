@@ -19,6 +19,7 @@ def extract_mace_data(
     num_spline_points=1024,
     r_min=0.5,
     compression_margin=None,
+    scf_defaults=None,
 ):
     """Extract data from pytorch model file into structure that can be
     written as symmetrix JSON data file
@@ -39,6 +40,9 @@ def extract_mace_data(
         compress the first-layer radial basis to 32 functions per ordered pair if
         its error stays below this fraction of the spline error; off by default
         because the compression error is systematic and shifts the pressure
+    scf_defaults: dict, default None
+        FixedPoint models only: the unrolled-loop defaults (num_scf_steps, mixing,
+        tolerance, constant_charge) to record in the JSON as a user setting
 
     Returns
     -------
@@ -70,6 +74,9 @@ def extract_mace_data(
     # ensure that splines goes smoothly to 0 at outer cutoff
     spline_bc_type = ("not-a-knot", "clamped")
 
+    if scf_defaults is not None and type(model).__name__ != "FixedPointCore":
+        raise ValueError("scf_defaults applies to FixedPoint (FixedPointCore) models only")
+
     # LSC owns its head validation. Generic MACE head conversion can rebuild
     # the model without its charge-transfer blocks.
     if type(model).__name__ == "LocalSplitCharges":
@@ -82,6 +89,19 @@ def extract_mace_data(
             r_min,
             head=head,
             compression_margin=compression_margin,
+        )
+
+    if type(model).__name__ == "FixedPointCore":
+        from .extract_mace_fixed_point import extract_mace_data_fixed_point
+
+        return extract_mace_data_fixed_point(
+            model,
+            atomic_numbers,
+            num_spline_points,
+            r_min,
+            head=head,
+            compression_margin=compression_margin,
+            scf_defaults=scf_defaults,
         )
 
     if type(model).__name__ == "VariationalQuadraticCore":

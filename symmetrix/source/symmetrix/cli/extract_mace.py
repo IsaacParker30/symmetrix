@@ -52,8 +52,26 @@ def main():
         "(0.5 if omitted) times the spline error. Off by default: a few percent "
         "faster, but its error is systematic and shifts the pressure.",
     )
+    parser.add_argument(
+        "--scf-defaults",
+        nargs=4,
+        metavar=("NUM_SCF_STEPS", "MIXING", "TOLERANCE", "CONSTANT_CHARGE"),
+        help="FixedPoint models only: the unrolled-loop defaults to record in the JSON, e.g. "
+        "100 0.1 1e-7 true (otherwise the native mace-tools defaults 200 0.1 1e-7 true).",
+    )
     parser.add_argument("--output", "-o", help="Output filename.")
     args = parser.parse_args()
+    scf_defaults = None
+    if args.scf_defaults is not None:
+        steps, mixing, tolerance, constant = args.scf_defaults
+        if constant.lower() not in ("true", "false"):
+            parser.error("CONSTANT_CHARGE must be true or false")
+        scf_defaults = {
+            "num_scf_steps": int(steps),
+            "mixing": float(mixing),
+            "tolerance": float(tolerance),
+            "constant_charge": constant.lower() == "true",
+        }
 
     import json
     from importlib.metadata import version
@@ -74,9 +92,10 @@ def main():
         num_spline_points=args.num_spline_points,
         r_min=args.r_min,
         compression_margin=args.compress_basis,
+        scf_defaults=scf_defaults,
     )
     packages = ("symmetrix", "mace-torch", "torch")
-    if output.get("model_type") == "LocalSplitCharges":
+    if output.get("model_type") in ("LocalSplitCharges", "FixedPoint"):
         packages += ("mace-scf", "graph-longrange", "e3nn")
     output["extracted_with"] = {p: version(p) for p in packages}
 
@@ -91,7 +110,12 @@ def main():
             "LSC ARCHITECTURE ONLY: learned layer parameters and radial splines "
             "are not exported yet; this file is not runnable."
         )
-    if output.get("export_status") == "parameters_and_splines":
+    if output.get("model_type") == "FixedPoint":
+        print(
+            "FixedPoint PARAMETERS AND SPLINES: backbone, local part, update block, field-feature constants "
+            "and energy readouts are exported (CUDA evaluator only)."
+        )
+    elif output.get("export_status") == "parameters_and_splines":
         print(
             "LSC PARAMETERS AND SPLINES: neural and electrostatic energy parameters "
             "are exported for native finite-cluster/fully-periodic energy, force and stress evaluation. "

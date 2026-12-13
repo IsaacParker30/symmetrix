@@ -5,6 +5,7 @@ from ase.calculators.calculator import BaseCalculator, all_changes
 
 from .lsc_ase import MACELSC as MACELSC
 from .vq_ase import MACEVQ as MACEVQ
+from .fixed_point_ase import MACEFixedPoint as MACEFixedPoint
 
 
 class MACEFoundation(BaseCalculator):

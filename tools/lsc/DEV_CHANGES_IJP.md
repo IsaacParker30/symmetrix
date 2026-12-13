@@ -121,3 +121,25 @@ Checks after each move (lab book, separation steps 2, 3 and 7, and after every l
   by 1.2e-10 eV/A^3, the run-to-run noise of the GPU reductions.
 
 No LSC behaviour, option or default changed.
+
+## 5. FixedPoint (self-consistent field) support (branch `fixed-point-from-vq`)
+
+FixedPoint models (`tools/fixed_point/README.md`; mace-tools `FixedPointCore` by Chuck Witt, Niamh O'Neill and
+William J Baldwin) live in their own files: `mace_fixed_point_cuda*.{hpp,cpp,cuh}`, `mace_fixed_point_parameters.*`,
+`mace_fixed_point_solver_device.cuh`, `extract_mace_fixed_point.py`, `fixed_point_ase.py`, `mace_fixed_point.cpp`
+(bindings) and the pair styles `symmetrix/mace/fixedpoint/cuda(/kk)`. Changes to shared code:
+
+- CUDA backbone (`mace_cuda_backbone.cuh`, `mace_cuda_packing.hpp`, `mace_lsc_cuda_local.cuh`,
+  `mace_lsc_cuda_reverse.cuh`): the channel count C is a template parameter with 64 and 128 instantiations (it was a
+  fixed 128). LSC and VQ still use 128 only.
+- Exporter (`extract_mace_common.py`): `_validate_backbone(model, allowed_channels=(128,))` reads C from the model;
+  LSC and VQ keep the 128-only check. `extract_mace_data.py` dispatches `FixedPointCore` models to the FixedPoint
+  exporter; `symmetrix_extract_mace` gains `--scf-defaults` (FixedPoint only).
+- `experimental.py` exports `MACEFixedPoint`; the CMake files add the new sources; `symmetrix.cpp` registers the
+  bindings.
+- `LSCCudaMesh` is not modified. The FixedPoint feature mesh is a separate, adapted copy.
+
+Checks: LSC and VQ JSON exports md5-identical before and after the exporter changes; on the GPU, LSC and VQ results before and after differ only by the
+process-to-process run-to-run noise of the float atomic accumulations (forces <= 3.3e-7 eV/A, energies <= 5e-10 eV;
+the base commit against itself in two processes shows the same), and repeats within one process are bit-identical.
+No LSC or VQ behaviour, option or default changed.

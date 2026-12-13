@@ -37,6 +37,7 @@ set(SYMMETRIX_SOURCE_FILES
     source/mace_vq.cpp
     source/mace_lsc_cuda_parameters.cpp
     source/mace_vq_cuda_parameters.cpp
+    source/mace_fixed_point_parameters.cpp
     source/mace_polar.cpp
     source/multilayer_perceptron.cpp
     source/multivariate_polynomial.cpp
@@ -101,15 +102,15 @@ if(SYMMETRIX_KOKKOS)
     if(Kokkos_ENABLE_CUDA)
         target_compile_options(symmetrix PRIVATE $<$<CONFIG:Release>:--use_fast_math>)
         find_package(CUDAToolkit REQUIRED)
-        target_sources(symmetrix PRIVATE source/mace_polar_cuda.cpp source/mace_lsc_cuda.cpp source/mace_lsc_cuda_mesh.cpp source/mace_lsc_cuda_partition_mesh.cpp source/mace_vq_cuda.cpp)
-        set_source_files_properties(source/mace_polar_cuda.cpp source/mace_lsc_cuda.cpp source/mace_lsc_cuda_mesh.cpp source/mace_lsc_cuda_partition_mesh.cpp source/mace_vq_cuda.cpp PROPERTIES COMPILE_OPTIONS --expt-relaxed-constexpr)
+        target_sources(symmetrix PRIVATE source/mace_polar_cuda.cpp source/mace_lsc_cuda.cpp source/mace_lsc_cuda_mesh.cpp source/mace_lsc_cuda_partition_mesh.cpp source/mace_vq_cuda.cpp source/mace_fixed_point_cuda.cpp source/mace_fixed_point_cuda_mesh.cpp)
+        set_source_files_properties(source/mace_polar_cuda.cpp source/mace_lsc_cuda.cpp source/mace_lsc_cuda_mesh.cpp source/mace_lsc_cuda_partition_mesh.cpp source/mace_vq_cuda.cpp source/mace_fixed_point_cuda.cpp source/mace_fixed_point_cuda_mesh.cpp PROPERTIES COMPILE_OPTIONS --expt-relaxed-constexpr)
         target_link_libraries(symmetrix PRIVATE CUDA::cublas CUDA::cufft CUDA::cusolver)
     endif()
 endif()
 
 # A CPU stub keeps the API/host parameter tests usable without CUDA dependencies.
 if(NOT (SYMMETRIX_KOKKOS AND Kokkos_ENABLE_CUDA))
-    target_sources(symmetrix PRIVATE source/mace_lsc_cuda_stub.cpp source/mace_lsc_cuda_mesh_stub.cpp source/mace_vq_cuda_stub.cpp)
+    target_sources(symmetrix PRIVATE source/mace_lsc_cuda_stub.cpp source/mace_lsc_cuda_mesh_stub.cpp source/mace_vq_cuda_stub.cpp source/mace_fixed_point_cuda_stub.cpp)
 endif()
 
 

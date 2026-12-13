@@ -243,11 +243,14 @@ void radial(LSCCudaParameters& model, const std::string& prefix, const json& val
 // Foundation's exact first-layer basis: keep the radial MLP's 64 hidden
 // functions and fold the fixed initial species features and linear maps into Q.
 // Other basis widths retain the existing expanded convolution path.
-void compact_first_layer(LSCCudaParameters& model,const json& j,const std::vector<double>& initial)
+// Returns whether the compact path was packed (a radial basis of exactly B functions); otherwise the expanded
+// convolution path is used. The evaluators report which one runs (can_compact_first_layer).
+bool compact_first_layer(LSCCudaParameters& model,const json& j,const std::vector<double>& initial)
 {
-    constexpr int B=64,C=128;
+    constexpr int B=64;
+    const int C=model.num_channels;
     const auto& values=j.at("radial_spline_values_0")[0];
-    if(values.size()!=B)return;
+    if(values.size()!=B)return false;
     const auto v=values.get<std::vector<std::vector<double>>>();
     const auto d=j.at("radial_spline_derivs_0")[0].get<std::vector<std::vector<double>>>();
     const auto U=j.at("radial_weights_0").get<std::vector<std::vector<double>>>();
@@ -283,19 +286,21 @@ void compact_first_layer(LSCCudaParameters& model,const json& j,const std::vecto
             map[(size_t(b)*B+n)*C+k]=x;
         }
         const auto name="compact_first.weights."+std::to_string(l);
-        real(model,name,{size_t(F),C},map);mixed_matrix(model,name,F,C);
+        real(model,name,{size_t(F),size_t(C)},map);mixed_matrix(model,name,F,C);
     }
+    return true;
 }
 
 template<int Layer> void validate_convolution(const json& file)
 {
+    const int C=file.at("num_channels").get<int>();
     const auto name="conv_tp_"+std::to_string(Layer);
     const auto& spec=file.at(name).at("spec");
     using Conv=lsc_cuda::LocalConvolution<Layer>;
     bool same=spec.size()==Conv::count;
     for(int i=0;same and i<Conv::count;++i){
         const auto t=Conv::terms[i];
-        same=spec[i]==json({128*t.lme,128*t.lm2,t.lm1,128*t.path});
+        same=spec[i]==json({C*t.lme,C*t.lm2,t.lm1,C*t.path});
     }
     if(not same)error("unsupported GPU convolution instructions in "+name+"; use the CPU evaluator");
 }
@@ -318,8 +323,9 @@ void validate_tables(const json& file)
 }
 
 // Backbone arrays of a validated model document: metadata, species data, both interaction layers, energy
-// readouts, radial splines, the compact first layer and the electrostatics parameters. initial: species x 128
-// initial node features (LSC: node embedding + oxidation embedding; VQ: node embedding).
+// readouts, radial splines, the compact first layer and the electrostatics parameters. initial: species x C
+// initial node features (LSC: node embedding + oxidation embedding; VQ and FixedPoint: node embedding). C (num_channels)
+// must be 64 or 128 (the widths the CUDA kernels are instantiated for); the CPU LSC/VQ readers accept only 128.
 LSCCudaParameters pack_cuda_backbone(const json& j,const std::string& precision,const std::vector<double>& initial)
 {
     if (not j.at("electrostatics").contains("energy_parameters")) error("missing electrostatic energy parameters; re-export the checkpoint");
@@ -328,6 +334,9 @@ LSCCudaParameters pack_cuda_backbone(const json& j,const std::string& precision,
     LSCCudaParameters model;
     model.precision=precision;
     model.num_elements=j.at("num_elements");model.num_channels=j.at("num_channels");
+    if(model.num_channels!=64 and model.num_channels!=128)
+        error("unsupported channel width "+std::to_string(model.num_channels)+" (the CUDA backbone supports 64 and 128)");
+    const size_t C=model.num_channels;
     model.num_interactions=j.at("architecture").at("num_interactions");
     model.num_knots=j.at("export_options").at("num_spline_points");
     model.r_cut=j.at("r_cut");model.r_min=j.at("radial_spline_r_min");
@@ -337,8 +346,8 @@ LSCCudaParameters pack_cuda_backbone(const json& j,const std::string& precision,
     integer(model,"source_element_indices",{species},j.at("source_element_indices"));
     put(model,"atomic_energies","float64",{species},numbers(j.at("atomic_energies")));
     real(model,"formal_charges",{species},j.at("formal_charges"));
-    real(model,"node_embedding",{species,128},j.at("node_embedding"));
-    real(model,"initial_embedding",{species,128},initial);
+    real(model,"node_embedding",{species,C},j.at("node_embedding"));
+    real(model,"initial_embedding",{species,C},initial);
     real(model,"radial_domain",{2},std::vector<double>{model.r_min,model.r_cut});
     for(int t=0;t<2;++t) {
         const auto suffix="_"+std::to_string(t), number=std::to_string(t);
@@ -360,7 +369,7 @@ LSCCudaParameters pack_cuda_backbone(const json& j,const std::string& precision,
         integer(model,B+"_spec",{j.at(B+"_spec").size(),3},j.at(B+"_spec"));
         real(model,B+"_coefficients",{j.at(B+"_coefficients").size()},j.at(B+"_coefficients"));
         integer(model,M+"_spec",{j.at(M+"_spec").size(),3},j.at(M+"_spec"));
-        real(model,M+"_weights",{species,j.at(M+"_spec").size(),128},j.at(M+"_weights"));
+        real(model,M+"_weights",{species,j.at(M+"_spec").size(),C},j.at(M+"_weights"));
         radial(model,"radial"+suffix,j.at("radial_spline_values"+suffix)[0],j.at("radial_spline_derivs"+suffix)[0],j.at("radial_weights"+suffix),t==1 and precision=="float32-mixed");
     }
     compact_first_layer(model,j,initial);

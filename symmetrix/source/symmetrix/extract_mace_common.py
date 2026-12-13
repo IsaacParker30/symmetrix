@@ -78,11 +78,14 @@ def _validate_energy_readout(readout, index, hidden, label):
     _silu_scale(readout.non_linearity, mlp.dim)
 
 
-def _validate_backbone(model):
-    """Checks shared by the LSC and VariationalQuadratic exporters: the MACE
+def _validate_backbone(model, allowed_channels=(128,)):
+    """Checks shared by the LSC, VariationalQuadratic and FixedPoint exporters: the MACE
     backbone (embeddings, two interaction layers, energy readouts) and the
     Gaussian charge/dipole electrostatics. Returns the architecture and
     electrostatics sections. The caller checks the model type first.
+
+    allowed_channels: the supported channel counts C of the hidden features
+    Cx0e+Cx1o (LSC and VQ: 128 only; FixedPoint: 64 or 128).
     """
     _require(len(model.heads) == 1, "only single-head models are supported")
     _require(
@@ -98,9 +101,17 @@ def _validate_backbone(model):
         "exactly two interactions, products, energy readouts, and charge-source maps are required",
     )
     _require(int(model.num_interactions) == 2, "num_interactions must be two")
-    hidden = Irreps("128x0e+128x1o")
+    _require(hasattr(model.products[0], "linear"), "the product block must end with a linear map")
+    product_out = Irreps(model.products[0].linear.irreps_out)
+    channels = product_out.count(Irreps("0e")[0].ir)
+    _require(
+        channels in allowed_channels,
+        f"the hidden features must have {' or '.join(str(c) for c in allowed_channels)} channels; "
+        f"found {product_out}",
+    )
+    hidden = Irreps(f"{channels}x0e+{channels}x1o")
     angular = Irreps.spherical_harmonics(3)
-    target = Irreps("128x0e+128x1o+128x2e+128x3o")
+    target = Irreps(f"{channels}x0e+{channels}x1o+{channels}x2e+{channels}x3o")
     charges = Irreps.spherical_harmonics(1)
     _require(
         model.spherical_harmonics.normalization == "component"
@@ -143,8 +154,8 @@ def _validate_backbone(model):
         "node embedding must match the species count",
     )
     _require(
-        Irreps(model.node_embedding.linear.irreps_out) == Irreps("128x0e"),
-        "initial node embedding must have 128 scalar channels",
+        Irreps(model.node_embedding.linear.irreps_out) == Irreps(f"{channels}x0e"),
+        f"initial node embedding must have {channels} scalar channels",
     )
 
     radial = model.radial_embedding
@@ -189,7 +200,7 @@ def _validate_backbone(model):
             Irreps(interaction.target_irreps) == target,
             f"{label} interaction target irreps are unsupported",
         )
-        input_irreps = Irreps("128x0e") if index == 0 else hidden
+        input_irreps = Irreps(f"{channels}x0e") if index == 0 else hidden
         _require(
             Irreps(interaction.linear_up.irreps_in) == input_irreps,
             f"{label} input irreps are unsupported",
@@ -232,6 +243,7 @@ def _validate_backbone(model):
     _require(energy.density_max_l == 1, "electrostatic density_max_l must be one")
     _positive(model.kspace_cutoff, "reciprocal-space cutoff")
     return {
+        "channels": channels,
         "hidden": hidden,
         "angular": angular,
         "charges": charges,
@@ -489,7 +501,14 @@ def _backbone_parameters_and_splines(model, output, num_spline_points, r_min, hi
 
 
 def _export_header(
-    model, atomic_numbers, num_spline_points, r_min, head, compression_margin, model_type
+    model,
+    atomic_numbers,
+    num_spline_points,
+    r_min,
+    head,
+    compression_margin,
+    model_type,
+    num_channels=128,
 ):
     """Check the export options and build the common JSON header (shared by the
     LSC and VariationalQuadratic exporters)."""
@@ -527,7 +546,7 @@ def _export_header(
         # Match extract_mace_data_polar's common model header and conventions.
         "format_version": 3,
         "model_type": model_type,
-        "num_channels": 128,
+        "num_channels": int(num_channels),
         "r_cut": r_cut,
         "l_max": 3,
         "L_max": 1,

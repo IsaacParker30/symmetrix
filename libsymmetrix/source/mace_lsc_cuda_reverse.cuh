@@ -66,12 +66,14 @@ __global__ void source_modulation_reverse(int N,const float* adj,const float* we
     if(i>=size_t(N)*C)return;const int n=i/C,u=i%C;
     for(int lm=0;lm<4;++lm){const size_t r=local_row(lm,n,N)*C+u;hidden_adj[r]+=adj[r]*weights[(size_t(lm>0)*N+n)*C+u];}
 }
+// Warps: blockDim.x/32 (4 for the 128-channel blocks, 2 for 64 channels).
+template<int Warps=4>
 __device__ inline void add_edge_gradient(int edge,float* gradient,double* edge_adj)
 {
-    __shared__ float sums[3][4];
+    __shared__ float sums[3][Warps];
     for(int d=0;d<3;++d){const float value=source_warp_sum(gradient[d]);if((threadIdx.x&31)==0)sums[d][threadIdx.x/32]=value;}
     __syncthreads();
-    if(threadIdx.x==0)for(int d=0;d<3;++d){float value=0;for(int w=0;w<4;++w)value+=sums[d][w];edge_adj[size_t(edge)*3+d]+=double(value);}
+    if(threadIdx.x==0)for(int d=0;d<3;++d){float value=0;for(int w=0;w<Warps;++w)value+=sums[d][w];edge_adj[size_t(edge)*3+d]+=double(value);}
 }
 __global__ void source_transfer_reverse(int N,const int* senders,const int* receivers,const float4* geometry,
     const float* Y,const float* Y_grad,const int* intervals,const float* coordinate,const float* radial,const float* grid,
@@ -166,13 +168,13 @@ __global__ void source_transfer_reverse_batched(int N,const int* starts,const in
     for(int lm=0;lm<4;++lm)atomicAdd(receiver_adj+local_row(lm,r,N)*C+u,receiver_gradient[lm]);
 }
 
-template<int Layer,bool Mixed,bool Ghosts=false>
+template<int Layer,bool Mixed,bool Ghosts=false,int C=local_channels>
 __global__ void local_convolution_reverse(int N,const int* senders,const int* receivers,const float4* geometry,
     const float* Y,const float* Y_grad,const int* intervals,const float* coordinate,const float* radial,const __half2* radial_half,
     const float* grid,const float* coefficients,const float* up,const float* message_adj,float* up_adj,double* edge_adj,int input_nodes=0)
 {
     const int all=Ghosts?input_nodes:N;
-    using Conv=LocalConvolution<Layer>;constexpr int C=local_channels,F=Conv::paths*C;
+    using Conv=LocalConvolution<Layer>;constexpr int F=Conv::paths*C;
     const int e=blockIdx.x,c=threadIdx.x,s=senders[e],r=receivers[e],k=intervals[e];
     float R[Conv::paths],dR[Conv::paths],gR[Conv::paths]={},gY[16]={},gH[Layer==0?1:4]={};
     for(int p=0;p<Conv::paths;++p){
@@ -189,7 +191,7 @@ __global__ void local_convolution_reverse(int N,const int* senders,const int* re
     float radial_adj=0;for(int p=0;p<Conv::paths;++p)radial_adj+=dR[p]*gR[p];radial_adj*=grid[2];
     const float4 q=geometry[e];const float unit[3]={q.x,q.y,q.z};float gradient[3];
     for(int d=0;d<3;++d){gradient[d]=radial_adj*unit[d];for(int m=0;m<16;++m)gradient[d]+=gY[m]*Y_grad[(size_t(e)*3+d)*16+m];}
-    add_edge_gradient(e,gradient,edge_adj);
+    add_edge_gradient<C/32>(e,gradient,edge_adj);
     if constexpr(Layer>0)for(int lm=0;lm<4;++lm)atomicAdd(up_adj+local_row(lm,s,all)*C+c,gH[lm]);
 }
 
@@ -228,14 +230,15 @@ __device__ __forceinline__ float local_reverse_weight(const float* coefficients,
 // Polar's receiver batching with foundation's factorized tensor-product reverse.
 // Stream one radial path at a time to avoid keeping R, dR and gR arrays live.
 // Preserve the four-warp edge reduction and atomic sender-feature updates.
-template<bool Mixed,bool Ghosts=false>
-__global__ void __launch_bounds__(local_channels,3) local_convolution_reverse_batched(
+template<bool Mixed,bool Ghosts=false,int C=local_channels>
+__global__ void __launch_bounds__(C,3) local_convolution_reverse_batched(
     int N,int M,const int* starts,const int* order,const int* senders,
     const float4* geometry,const float* Y,const float* Y_grad,const int* intervals,
     const float* coordinate,const float* radial,const __half2* radial_half,const float* grid,
     const float* coefficients,const float* up,const float* message_adj,float* up_adj,double* edge_adj)
 {
-    using Conv=LocalConvolution<1>;constexpr int C=local_channels,F=Conv::paths*C,Batch=32;
+    using Conv=LocalConvolution<1>;constexpr int F=Conv::paths*C,Batch=32;
+    static_assert(C>=Batch,"local_convolution_reverse_batched stages one edge per thread");
     struct Edge {float y[16],dy[48],t;float4 geometry;int e,s,k;};
     __shared__ Edge staged[Batch];
     const int r=blockIdx.x,c=threadIdx.x,all=Ghosts?M:N;
@@ -278,7 +281,7 @@ __global__ void __launch_bounds__(local_channels,3) local_convolution_reverse_ba
             radial_adj*=grid[2];
             const float unit[3]={q.geometry.x,q.geometry.y,q.geometry.z};float gradient[3];
             for(int d=0;d<3;++d){gradient[d]=radial_adj*unit[d];for(int m=0;m<16;++m)gradient[d]+=gY[m]*q.dy[d*16+m];}
-            add_edge_gradient(q.e,gradient,edge_adj);
+            add_edge_gradient<C/32>(q.e,gradient,edge_adj);
             for(int lm=0;lm<4;++lm)atomicAdd(up_adj+local_row(lm,q.s,all)*C+c,gH[lm]);
             // add_edge_gradient's shared reduction must be consumed before reuse.
             __syncthreads();

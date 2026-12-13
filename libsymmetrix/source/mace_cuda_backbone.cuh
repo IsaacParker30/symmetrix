@@ -49,6 +49,15 @@ LSCCudaArray host_array(const LSCCudaArray& metadata)
     return out;
 }
 
+// The channel widths the CUDA backbone kernels are instantiated for (one thread per channel). LSC and VQ use 128;
+// FixedPoint models are 64 or 128 wide. Calls f(std::integral_constant<int, C>).
+template<class F> void with_channels(int C,F&& f)
+{
+    if(C==128)f(std::integral_constant<int,128>{});
+    else if(C==64)f(std::integral_constant<int,64>{});
+    else throw std::invalid_argument("MACELSCCuda: unsupported channel width "+std::to_string(C)+" (the CUDA backbone supports 64 and 128)");
+}
+
 // Device state of one evaluator: stream, cuBLAS handle, uploaded parameters and named workspace buffers.
 struct CudaBackbone {
     bool compact_first_active=false;
@@ -412,29 +421,32 @@ void cuda_backbone_layer(Model& m,CudaBackbone& d,int t)
             else {
             d.linear("linear_up"+suffix,input_nodes,lifted_input,up,mixed);
             const auto cg=d.parameter<float>("conv_tp"+suffix+".coefficients");
+            with_channels(C,[&](auto width){
+            constexpr int W=decltype(width)::value;
             if(remote){
             if(t==0){
-                lsc_cuda::local_convolution<0,false,true><<<N,C,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
+                lsc_cuda::local_convolution<0,false,true,W><<<N,W,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
                     d.parameter<float>("radial_0.coefficients"),nullptr,cg,up,message,input_nodes);
             }else if(m.float32_mixed){
-                lsc_cuda::local_convolution<1,true,true><<<N,C,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
+                lsc_cuda::local_convolution<1,true,true,W><<<N,W,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
                     d.parameter<float>("radial_1.c01"),d.parameter<__half2>("radial_1.c23"),cg,up,message,input_nodes);
             }else{
-                lsc_cuda::local_convolution<1,false,true><<<N,C,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
+                lsc_cuda::local_convolution<1,false,true,W><<<N,W,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
                     d.parameter<float>("radial_1.coefficients"),nullptr,cg,up,message,input_nodes);
             }
             }else{
             if(t==0){
-                lsc_cuda::local_convolution<0,false><<<N,C,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
+                lsc_cuda::local_convolution<0,false,false,W><<<N,W,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
                     d.parameter<float>("radial_0.coefficients"),nullptr,cg,up,message);
             }else if(m.float32_mixed){
-                lsc_cuda::local_convolution<1,true><<<N,C,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
+                lsc_cuda::local_convolution<1,true,false,W><<<N,W,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
                     d.parameter<float>("radial_1.c01"),d.parameter<__half2>("radial_1.c23"),cg,up,message);
             }else{
-                lsc_cuda::local_convolution<1,false><<<N,C,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
+                lsc_cuda::local_convolution<1,false,false,W><<<N,W,0,stream>>>(N,starts,order,senders,Y,intervals,coordinate,
                     d.parameter<float>("radial_1.coefficients"),nullptr,cg,up,message);
             }
             }
+            });
             check(cudaGetLastError(),"launch fused local convolution");
             // linear_t includes the exported average-neighbor normalization.
             d.linear("linear"+suffix,N,message,A,mixed);
@@ -448,7 +460,9 @@ void cuda_backbone_layer(Model& m,CudaBackbone& d,int t)
             // gather or transferring learned features off the device.
             for(int e=0;e<m.num_elements;++e){
                 d.linear("skip"+suffix+"."+std::to_string(e),N,input,residual,mixed);
-                lsc_cuda::add_species_residual<<<(nn*4*C+255)/256,256,0,stream>>>(N,types,e,residual,H);
+                with_channels(C,[&](auto width){
+                    lsc_cuda::add_species_residual<decltype(width)::value><<<(nn*4*C+255)/256,256,0,stream>>>(N,types,e,residual,H);
+                });
                 check(cudaGetLastError(),"add species-dependent local residual");
             }
             d.readout(t,N,H,energies+nn*t,mixed);
@@ -484,7 +498,9 @@ void cuda_backbone_first_layer(Model& m,CudaBackbone& d)
     if(N){
 
         const auto types=d.working<int>("node_types");
-        lsc_cuda::initial_features<<<(nn*C+255)/256,256,0,stream>>>(N,types,d.parameter<float>("initial_embedding"),initial);
+        with_channels(C,[&](auto width){
+            lsc_cuda::initial_features<decltype(width)::value><<<(nn*C+255)/256,256,0,stream>>>(N,types,d.parameter<float>("initial_embedding"),initial);
+        });
         check(cudaGetLastError(),"launch initial local features");
         const auto starts=d.working<int>("incoming_starts");
         const auto order=d.working<int>("incoming_edges");
@@ -494,7 +510,9 @@ void cuda_backbone_first_layer(Model& m,CudaBackbone& d)
         const auto coordinate=d.working<float>("spline_coordinate");
         if(M!=N){
             auto all=d.buffer<float>("initial_all",size_t(M)*C);
-            lsc_cuda::initial_features<<<(size_t(M)*C+255)/256,256,0,stream>>>(M,d.working<int>("node_types_all"),d.parameter<float>("initial_embedding"),all);
+            with_channels(C,[&](auto width){
+                lsc_cuda::initial_features<decltype(width)::value><<<(size_t(M)*C+255)/256,256,0,stream>>>(M,d.working<int>("node_types_all"),d.parameter<float>("initial_embedding"),all);
+            });
             check(cudaGetLastError(),"initialize ghost species embeddings");
         }
         cuda_backbone_layer(m,d,0);
@@ -605,16 +623,19 @@ void cuda_backbone_reverse_layer(Model& m,CudaBackbone& d,int t)
                 const auto Y=d.working<float>("spherical_harmonics"),dY=d.working<float>("spherical_harmonics_gradient"),coordinate=d.working<float>("spline_coordinate");
                 const auto intervals=d.working<int>("intervals");const auto cg=d.parameter<float>("conv_tp"+suffix+".coefficients"),grid=d.parameter<float>("radial"+suffix+".grid");
                 const auto up=d.working<float>("local_up"+suffix);
-                if(t==0)lsc_cuda::local_convolution_reverse<0,false><<<E,C,0,stream>>>(N,senders,receivers,geometry,Y,dY,intervals,coordinate,d.parameter<float>("radial_0.coefficients"),nullptr,grid,cg,up,message_adj,up_adj,edge_adj);
+                with_channels(C,[&](auto width){
+                constexpr int W=decltype(width)::value;
+                if(t==0)lsc_cuda::local_convolution_reverse<0,false,false,W><<<E,W,0,stream>>>(N,senders,receivers,geometry,Y,dY,intervals,coordinate,d.parameter<float>("radial_0.coefficients"),nullptr,grid,cg,up,message_adj,up_adj,edge_adj);
                 else if(m.use_batched_reverse){
                     if(m.float32_mixed)
-                        lsc_cuda::local_convolution_reverse_batched<true,false><<<N,C,0,stream>>>(N,N,d.working<int>("incoming_starts"),d.working<int>("incoming_edges"),senders,geometry,Y,dY,intervals,coordinate,d.parameter<float>("radial_1.c01"),d.parameter<__half2>("radial_1.c23"),grid,cg,up,message_adj,up_adj,edge_adj);
+                        lsc_cuda::local_convolution_reverse_batched<true,false,W><<<N,W,0,stream>>>(N,N,d.working<int>("incoming_starts"),d.working<int>("incoming_edges"),senders,geometry,Y,dY,intervals,coordinate,d.parameter<float>("radial_1.c01"),d.parameter<__half2>("radial_1.c23"),grid,cg,up,message_adj,up_adj,edge_adj);
                     else
-                        lsc_cuda::local_convolution_reverse_batched<false,false><<<N,C,0,stream>>>(N,N,d.working<int>("incoming_starts"),d.working<int>("incoming_edges"),senders,geometry,Y,dY,intervals,coordinate,d.parameter<float>("radial_1.coefficients"),nullptr,grid,cg,up,message_adj,up_adj,edge_adj);
+                        lsc_cuda::local_convolution_reverse_batched<false,false,W><<<N,W,0,stream>>>(N,N,d.working<int>("incoming_starts"),d.working<int>("incoming_edges"),senders,geometry,Y,dY,intervals,coordinate,d.parameter<float>("radial_1.coefficients"),nullptr,grid,cg,up,message_adj,up_adj,edge_adj);
                     ++m.batched_reverse_calls;
                 }
-                else if(m.float32_mixed)lsc_cuda::local_convolution_reverse<1,true><<<E,C,0,stream>>>(N,senders,receivers,geometry,Y,dY,intervals,coordinate,d.parameter<float>("radial_1.c01"),d.parameter<__half2>("radial_1.c23"),grid,cg,up,message_adj,up_adj,edge_adj);
-                else lsc_cuda::local_convolution_reverse<1,false><<<E,C,0,stream>>>(N,senders,receivers,geometry,Y,dY,intervals,coordinate,d.parameter<float>("radial_1.coefficients"),nullptr,grid,cg,up,message_adj,up_adj,edge_adj);
+                else if(m.float32_mixed)lsc_cuda::local_convolution_reverse<1,true,false,W><<<E,W,0,stream>>>(N,senders,receivers,geometry,Y,dY,intervals,coordinate,d.parameter<float>("radial_1.c01"),d.parameter<__half2>("radial_1.c23"),grid,cg,up,message_adj,up_adj,edge_adj);
+                else lsc_cuda::local_convolution_reverse<1,false,false,W><<<E,W,0,stream>>>(N,senders,receivers,geometry,Y,dY,intervals,coordinate,d.parameter<float>("radial_1.coefficients"),nullptr,grid,cg,up,message_adj,up_adj,edge_adj);
+                });
                 check(cudaGetLastError(),"reverse fused local convolution");
             }
             // The initial species/formal-charge embedding is independent of

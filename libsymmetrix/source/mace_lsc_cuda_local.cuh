@@ -23,15 +23,17 @@ __host__ __device__ inline size_t message_row(int lme,int node,int nodes,int lay
 struct LocalEdge {float Y[16],u;int knot,sender;};
 // Like Polar's k_Phi1, one block owns each receiver and one thread each channel.
 // Read the already-tested geometry; evaluate radial values inside aggregation.
-template<int Layer,bool Mixed,bool Ghosts=false>
-__global__ void __launch_bounds__(local_channels) local_convolution(
+// C: the channel width (64 or 128; one thread per channel). The default keeps the LSC/VQ instantiations.
+template<int Layer,bool Mixed,bool Ghosts=false,int C=local_channels>
+__global__ void __launch_bounds__(C) local_convolution(
     int N,const int* starts,const int* edge_order,const int* senders,
     const float* Y,const int* intervals,const float* coordinate,
     const float* radial,const __half2* radial_half,const float* cg,
     const float* up,float* message,int input_nodes=0)
 {
     using Conv=LocalConvolution<Layer>;
-    constexpr int C=local_channels,F=Conv::paths*C,Batch=64;
+    constexpr int F=Conv::paths*C,Batch=64;
+    static_assert(C>=Batch,"local_convolution stages one edge per thread");
     __shared__ LocalEdge staged[Batch];
     const int node=blockIdx.x,channel=threadIdx.x;
     float accumulator[Conv::width]={};
@@ -85,22 +87,24 @@ __global__ void local_contraction(int N, int C, const int* types, const float* M
 }
 
 
+template<int C=local_channels>
 __global__ void initial_features(int N,const int* types,const float* embedding,float* features)
 {
     const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
-    if(i<size_t(N)*local_channels)features[i]=embedding[types[i/local_channels]*local_channels+i%local_channels];
+    if(i<size_t(N)*C)features[i]=embedding[types[i/C]*C+i%C];
 }
 __global__ void linear_bias(size_t count,int channels,float* features,const float* bias)
 {
     const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
     if(i<count)features[i]+=bias[i%channels];
 }
+template<int C=local_channels>
 __global__ void add_species_residual(int N,const int* types,int species,const float* residual,float* hidden)
 {
     const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
-    if(i>=size_t(N)*4*local_channels)return;
-    const size_t scalar=size_t(N)*local_channels;
-    const int node=i<scalar?i/local_channels:(i-scalar)/(3*local_channels);
+    if(i>=size_t(N)*4*C)return;
+    const size_t scalar=size_t(N)*C;
+    const int node=i<scalar?i/C:(i-scalar)/(3*C);
     if(types[node]==species)hidden[i]+=residual[i];
 }
 // Preserve the atomic reference in FP64, as Polar does. Cast each learned

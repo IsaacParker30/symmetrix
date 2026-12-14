@@ -9,6 +9,10 @@
 #include <string>
 #include <vector>
 
+// The widest electron readout MLP layer the GPU kernels hold for channel width C: 256, or 2C above C = 128 (the
+// SmoothDevReadout MLP input is 2C wide: scalars and l = 1 norms).
+constexpr long fixed_point_electron_width(long C) { return 2 * C > 256 ? 2 * C : 256; }
+
 struct FixedPointParameters {
     int num_channels = 0, num_species = 0, num_widths = 0, num_features = 0;
     // Update block: "OneBodyVariableUpdate" (affine: U = c + A v) or "OneBodyScaledNonLinearUpdate" (U non-linear in

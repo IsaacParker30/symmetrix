@@ -130,14 +130,20 @@ William J Baldwin) live in their own files: `mace_fixed_point_cuda*.{hpp,cpp,cuh
 (bindings) and the pair styles `symmetrix/mace/fixedpoint/cuda(/kk)`. Changes to shared code:
 
 - CUDA backbone (`mace_cuda_backbone.cuh`, `mace_cuda_packing.hpp`, `mace_lsc_cuda_local.cuh`,
-  `mace_lsc_cuda_reverse.cuh`): the channel count C is a template parameter with 64 and 128 instantiations (it was a
-  fixed 128). LSC and VQ still use 128 only.
+  `mace_lsc_cuda_reverse.cuh`): the channel count C is a template parameter (it was a fixed 128), instantiated
+  for every multiple of 32 from 32 to 256 (`with_channels`; `supported_cuda_channels` in `mace_lsc_cuda.hpp`). The
+  local convolution stages min(C, 64) edges per pass (64 as before for C >= 64). LSC and VQ exports are still 128
+  wide (CPU readers and VQ heads unchanged).
 - Exporter (`extract_mace_common.py`): `_validate_backbone(model, allowed_channels=(128,))` reads C from the model;
   LSC and VQ keep the 128-only check. `extract_mace_data.py` dispatches `FixedPointCore` models to the FixedPoint
   exporter; `symmetrix_extract_mace` gains `--scf-defaults` (FixedPoint only).
 - `experimental.py` exports `MACEFixedPoint`; the CMake files add the new sources; `symmetrix.cpp` registers the
   bindings.
 - `LSCCudaMesh` is not modified. The FixedPoint feature mesh is a separate, adapted copy.
+- Checks of the channel generalisation (64/128 -> multiples of 32): LSC, VQ and FixedPoint 64/128 results before and
+  after differ only by the run-to-run noise of one build (float atomic accumulation order); time per call unchanged
+  (C128 3339 atoms 30.2 ms, C64 2134 atoms 21.4 ms, RTX 5090); random-weight 32/96/256-channel FixedPoint models
+  agree with mace-tools (exact fixed point and the native damped loop).
 
 Checks: LSC and VQ JSON exports md5-identical before and after the exporter changes; on the GPU, LSC and VQ results before and after differ only by the
 process-to-process run-to-run noise of the float atomic accumulations (forces <= 3.3e-7 eV/A, energies <= 5e-10 eV;

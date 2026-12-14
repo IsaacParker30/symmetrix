@@ -6,7 +6,7 @@
 #include <fstream>
 #include <map>
 
-// FixedPoint packing: the shared backbone arrays (initial node features = node_embedding; channel width 64 or 128),
+// FixedPoint packing: the shared backbone arrays (initial node features = node_embedding; channel width a multiple of 32 from 32 to 256),
 // then the fixed-point local part and update block. Validated here (the CPU LSC/VQ readers are not used).
 namespace {
 
@@ -93,7 +93,7 @@ FixedPointCudaParameters prepare_fixed_point_cuda_parameters(const std::string& 
     require(f.at("format_version") == 1, "unsupported fixed_point format_version");
     const size_t C = j.at("num_channels").get<size_t>();
     require(f.at("num_channels").get<size_t>() == C, "fixed_point.num_channels differs from num_channels");
-    require(C == 64 or C == 128, "channel width must be 64 or 128");
+    require(supported_cuda_channels(long(C)), "channel width must be a multiple of 32 from 32 to 256");
 
     FixedPointCudaParameters out;
     out.arrays = pack_cuda_backbone(j, precision, numbers(j.at("node_embedding")));
@@ -284,7 +284,9 @@ FixedPointCudaParameters prepare_fixed_point_cuda_parameters(const std::string& 
         for (size_t k = 0; k < layers.size(); ++k) {
             const auto& L = layers[k];
             const size_t in = L.at("in"), out_width = L.at("out");
-            require(in == width and in <= 256 and out_width <= 256, "electron MLP: inconsistent widths (<= 256)");
+            const size_t limit = size_t(fixed_point_electron_width(long(C)));
+            require(in == width and in <= limit and out_width <= limit,
+                    "electron MLP: inconsistent widths (<= " + std::to_string(limit) + ")");
             p.el_mlp_in.push_back(int(in));
             p.el_mlp_out.push_back(int(out_width));
             p.el_mlp_activation.push_back(L.at("activation").get<bool>() ? 1 : 0);

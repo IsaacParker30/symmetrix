@@ -1,7 +1,7 @@
 #pragma once
 // GPU evaluator of FixedPoint (self-consistent field) MACE models: the mace-tools FixedPointCore model by Chuck Witt,
 // Niamh O'Neill and William J Baldwin. Same backbone kernels and host code as MACELSCCuda and MACEVQCuda
-// (mace_cuda_backbone.cuh), channel width 64 or 128. The fixed-point local part (rho0, the layer mixer x and the update
+// (mace_cuda_backbone.cuh), channel width a multiple of 32 from 32 to 256. The fixed-point local part (rho0, the layer mixer x and the update
 // block) is float64 per atom; the per-node linear maps run in float64 (head_precision "float64") or in float32
 // (head_precision "network").
 #include <array>

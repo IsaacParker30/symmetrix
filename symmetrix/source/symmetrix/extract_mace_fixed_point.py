@@ -15,7 +15,8 @@ Supported (the exporter refuses anything else, naming the block):
   update     OneBodyVariableUpdate (affine) or OneBodyScaledNonLinearUpdate, with BiasedLinearPotentialEmbedding and
              NoNonLinearity or (scaled update only) MLPNonLinearity
   electron   OneBodyMLPFieldReadout or SmoothDevReadout (with ZeroOffsetScalarNormReadout), or no electron energy
-  channels   64 or 128 (Cx0e+Cx1o), density and feature max_l 1, receiver normalisation, mixed_periodic
+  channels   any multiple of 32 from 32 to 256 (Cx0e+Cx1o), density and feature max_l 1, receiver normalisation,
+             mixed_periodic
 
 Conventions of the JSON ``fixed_point`` section:
   * Hidden features (H1, H2, x and every hidden intermediate) use the Symmetrix layout [l][m][channel].
@@ -45,7 +46,8 @@ from .extract_mace_common import (
 with torch.serialization.safe_globals([slice]):
     from e3nn.o3 import Irreps
 
-SUPPORTED_CHANNELS = (64, 128)
+# the CUDA backbone instantiates every multiple of 32 from 32 to 256 (supported_cuda_channels, mace_lsc_cuda.hpp)
+SUPPORTED_CHANNELS = tuple(range(32, 257, 32))
 NATIVE_SCF_DEFAULTS = {
     "num_scf_steps": 200,
     "mixing": 0.1,

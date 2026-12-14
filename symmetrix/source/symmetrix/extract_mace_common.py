@@ -85,7 +85,7 @@ def _validate_backbone(model, allowed_channels=(128,)):
     electrostatics sections. The caller checks the model type first.
 
     allowed_channels: the supported channel counts C of the hidden features
-    Cx0e+Cx1o (LSC and VQ: 128 only; FixedPoint: 64 or 128).
+    Cx0e+Cx1o (LSC and VQ: 128 only; FixedPoint: multiples of 32 from 32 to 256).
     """
     _require(len(model.heads) == 1, "only single-head models are supported")
     _require(
@@ -106,7 +106,7 @@ def _validate_backbone(model, allowed_channels=(128,)):
     channels = product_out.count(Irreps("0e")[0].ir)
     _require(
         channels in allowed_channels,
-        f"the hidden features must have {' or '.join(str(c) for c in allowed_channels)} channels; "
+        f"the hidden features must have {', '.join(str(c) for c in allowed_channels)} channels; "
         f"found {product_out}",
     )
     hidden = Irreps(f"{channels}x0e+{channels}x1o")

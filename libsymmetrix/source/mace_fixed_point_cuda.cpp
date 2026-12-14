@@ -1716,13 +1716,13 @@ void MACEFixedPointCuda::compute_forces()
             with_channels(C, [&](auto width) {
                 constexpr int W = decltype(width)::value;
                 if (model.electron_type == "OneBodyMLPFieldReadout")
-                    fp_cuda::electron_mlpfield_reverse<W><<<N, W, 0, stream>>>(N, F, d.working<float>("H2"), rho, rho0,
+                    fp_cuda::electron_mlpfield_reverse<W><<<N, W, fp_cuda::shared_bytes(fp_cuda::electron_mlpfield_reverse<W>, fp_cuda::electron_mlpfield_reverse_shared<W>), stream>>>(N, F, d.working<float>("H2"), rho, rho0,
                         d.working<double>("fp_v"), d.parameter<double>("fp.el.q"), d.parameter<double>("fp.el.q_bias"),
                         d.parameter<double>("fp.el.v"), d.parameter<double>("fp.el.v_bias"),
                         d.parameter<double>("fp.el.dot_q"), d.parameter<double>("fp.el.dot_v"), d.electron_mlp, rho_le,
                         v_le, H2_le);
                 else
-                    fp_cuda::electron_smoothdev_reverse<W><<<N, W, 0, stream>>>(N, d.working<int>("node_types"),
+                    fp_cuda::electron_smoothdev_reverse<W><<<N, W, fp_cuda::shared_bytes(fp_cuda::electron_smoothdev_reverse<W>, fp_cuda::electron_smoothdev_reverse_shared<W>), stream>>>(N, d.working<int>("node_types"),
                         d.working<float>("H2"), rho, rho0, d.parameter<double>("fp.el.scale"), model.el_has_scale,
                         model.el_scale_clamp, d.parameter<double>("fp.el.up_q"), d.parameter<double>("fp.el.nf"),
                         d.parameter<double>("fp.el.nf_bias"), d.parameter<double>("fp.el.tp"),
@@ -2035,13 +2035,13 @@ void MACEFixedPointCuda::compute_forces_unrolled()
         with_channels(C, [&](auto width) {
             constexpr int W = decltype(width)::value;
             if (model.electron_type == "OneBodyMLPFieldReadout")
-                fp_cuda::electron_mlpfield_reverse<W><<<N, W, 0, stream>>>(N, F, d.working<float>("H2"), y, rho0,
+                fp_cuda::electron_mlpfield_reverse<W><<<N, W, fp_cuda::shared_bytes(fp_cuda::electron_mlpfield_reverse<W>, fp_cuda::electron_mlpfield_reverse_shared<W>), stream>>>(N, F, d.working<float>("H2"), y, rho0,
                     d.working<double>("fp_v"), d.parameter<double>("fp.el.q"), d.parameter<double>("fp.el.q_bias"),
                     d.parameter<double>("fp.el.v"), d.parameter<double>("fp.el.v_bias"),
                     d.parameter<double>("fp.el.dot_q"), d.parameter<double>("fp.el.dot_v"), d.electron_mlp, rho_le,
                     v_le, H2_le);
             else
-                fp_cuda::electron_smoothdev_reverse<W><<<N, W, 0, stream>>>(N, d.working<int>("node_types"),
+                fp_cuda::electron_smoothdev_reverse<W><<<N, W, fp_cuda::shared_bytes(fp_cuda::electron_smoothdev_reverse<W>, fp_cuda::electron_smoothdev_reverse_shared<W>), stream>>>(N, d.working<int>("node_types"),
                     d.working<float>("H2"), y, rho0, d.parameter<double>("fp.el.scale"), model.el_has_scale,
                     model.el_scale_clamp, d.parameter<double>("fp.el.up_q"), d.parameter<double>("fp.el.nf"),
                     d.parameter<double>("fp.el.nf_bias"), d.parameter<double>("fp.el.tp"),

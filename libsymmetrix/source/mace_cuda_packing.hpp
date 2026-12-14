@@ -325,7 +325,7 @@ void validate_tables(const json& file)
 // Backbone arrays of a validated model document: metadata, species data, both interaction layers, energy
 // readouts, radial splines, the compact first layer and the electrostatics parameters. initial: species x C
 // initial node features (LSC: node embedding + oxidation embedding; VQ and FixedPoint: node embedding). C (num_channels)
-// must be 64 or 128 (the widths the CUDA kernels are instantiated for); the CPU LSC/VQ readers accept only 128.
+// must be a multiple of 32 from 32 to 256 (supported_cuda_channels: the widths the CUDA kernels are instantiated for).
 LSCCudaParameters pack_cuda_backbone(const json& j,const std::string& precision,const std::vector<double>& initial)
 {
     if (not j.at("electrostatics").contains("energy_parameters")) error("missing electrostatic energy parameters; re-export the checkpoint");
@@ -334,8 +334,8 @@ LSCCudaParameters pack_cuda_backbone(const json& j,const std::string& precision,
     LSCCudaParameters model;
     model.precision=precision;
     model.num_elements=j.at("num_elements");model.num_channels=j.at("num_channels");
-    if(model.num_channels!=64 and model.num_channels!=128)
-        error("unsupported channel width "+std::to_string(model.num_channels)+" (the CUDA backbone supports 64 and 128)");
+    if(not supported_cuda_channels(model.num_channels))
+        error("unsupported channel width "+std::to_string(model.num_channels)+" (the CUDA backbone supports multiples of 32 from 32 to 256)");
     const size_t C=model.num_channels;
     model.num_interactions=j.at("architecture").at("num_interactions");
     model.num_knots=j.at("export_options").at("num_spline_points");

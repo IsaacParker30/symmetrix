@@ -1,6 +1,6 @@
 #pragma once
 // Kernels of MACEFixedPointCuda (the mace-tools FixedPointCore model by Chuck Witt, Niamh O'Neill and William J Baldwin).
-// Per-atom work runs one block per atom with C threads (one per channel; C = 64 or 128). Hidden features use the
+// Per-atom work runs one block per atom with C threads (one per channel; C a multiple of 32 up to 256). Hidden features use the
 // backbone layout [l][node][m][channel]: l = 0 block N x C, then the l = 1 block N x 3 x C. T is the storage type of
 // the hidden-feature intermediates (float: head_precision "network", double: "float64"); arithmetic is float64.
 #include <cuda_runtime.h>
@@ -350,7 +350,9 @@ __global__ void renormalise(int N, const double* rho, const double* chi, double 
 }
 
 // ---- Local electron energy (mace-tools OneBodyMLPFieldReadout / SmoothDevReadout), forward ----
-constexpr int max_electron_width = 256;
+// shared buffers of the electron readout MLP: fixed_point_electron_width(C) doubles each (256 up to C = 128)
+template <int C>
+constexpr int electron_width = int(fixed_point_electron_width(C));
 
 struct ElectronMLP {
     int layers = 0;
@@ -360,8 +362,9 @@ struct ElectronMLP {
     const double* bias[max_mlp_layers] = {};
 };
 
-// Block-wide MLP on shared buffers (in, out: max_electron_width doubles each); returns the buffer holding the result.
-// pre[layer][o] (optional, [layers][max_electron_width]) keeps the pre-activations for the reverse.
+// Block-wide MLP on shared buffers (in, out: Width doubles each); returns the buffer holding the result.
+// pre[layer][o] (optional, [layers][Width]) keeps the pre-activations for the reverse.
+template <int Width>
 __device__ double* electron_mlp(const ElectronMLP& mlp, double* in, double* out, double* pre = nullptr)
 {
     for (int layer = 0; layer < mlp.layers; ++layer) {
@@ -370,7 +373,7 @@ __device__ double* electron_mlp(const ElectronMLP& mlp, double* in, double* out,
         for (int o = threadIdx.x; o < n_out; o += blockDim.x) {
             double acc = mlp.bias[layer][o];
             for (int k = 0; k < n_in; ++k) acc += in[k] * W[size_t(k) * n_out + o];
-            if (pre) pre[layer * max_electron_width + o] = acc;
+            if (pre) pre[layer * Width + o] = acc;
             if (mlp.activation[layer]) acc = mlp.scale[layer] * acc / (1.0 + exp(-acc));
             out[o] = acc;
         }
@@ -390,7 +393,7 @@ __global__ void electron_mlpfield(int N, int F, const float* H2, const double* r
                                   const double* q, const double* qb, const double* Vw, const double* vb,
                                   const double* Dq, const double* Dv, ElectronMLP mlp, double* energy)
 {
-    __shared__ double qup[4 * C], vup[4 * C], buf_a[max_electron_width], buf_b[max_electron_width];
+    __shared__ double qup[4 * C], vup[4 * C], buf_a[electron_width<C>], buf_b[electron_width<C>];
     const int i = blockIdx.x, u = threadIdx.x;
     for (int lm = 0; lm < 4; ++lm) {
         const double s = rho[size_t(i) * 4 + lm] + rho0[size_t(i) * 4 + lm];
@@ -410,7 +413,7 @@ __global__ void electron_mlpfield(int N, int F, const float* H2, const double* r
     }
     buf_a[u] = inv;
     __syncthreads();
-    const double* result = electron_mlp(mlp, buf_a, buf_b);
+    const double* result = electron_mlp<electron_width<C>>(mlp, buf_a, buf_b);
     if (u == 0) energy[i] = result[0];
 }
 
@@ -423,7 +426,7 @@ __global__ void electron_smoothdev(int N, const int* types, const float* H2, con
                                    const double* nf, const double* nfb, const double* T, const double* Ws,
                                    const double* bs, ElectronMLP mlp, double eps, double offset, double* energy)
 {
-    __shared__ double h[4 * C], m[4 * C], t[4 * C], buf_a[max_electron_width], buf_b[max_electron_width];
+    __shared__ double h[4 * C], m[4 * C], t[4 * C], buf_a[electron_width<C>], buf_b[electron_width<C>];
     const int i = blockIdx.x, u = threadIdx.x, z = types[i];
     const double inv_scale = has_scale ? 1.0 / fmax(scale[z], clamp) : 1.0;
     double delta[4];
@@ -462,7 +465,7 @@ __global__ void electron_smoothdev(int N, const int* types, const float* H2, con
     buf_a[u] = scalar;
     buf_a[C + u] = sqrt(norm2);
     __syncthreads();
-    const double* result = electron_mlp(mlp, buf_a, buf_b);
+    const double* result = electron_mlp<electron_width<C>>(mlp, buf_a, buf_b);
     if (u == 0) {
         double d2 = 0;
         for (int lm = 0; lm < 4; ++lm) d2 += delta[lm] * delta[lm];
@@ -472,12 +475,13 @@ __global__ void electron_smoothdev(int N, const int* types, const float* H2, con
 
 // ---- Reverse of the local electron energy (stage 6): d(sum_i e_i)/d inputs ----
 // Block-wide MLP forward keeping the pre-activations pre[layer][o], then the reverse from a scalar seed 1 on the
-// (single) output: returns the input adjoint in `adjoint` (width in[0]). Buffers: in/out max_electron_width each.
+// (single) output: returns the input adjoint in `adjoint` (width in[0]). Buffers: in/out Width doubles each.
+template <int Width>
 __device__ void electron_mlp_reverse(const ElectronMLP& mlp, double* in, double* out, double* pre, double* adjoint)
 {
     // forward (pre-activations), the input stays in pre-layer buffer 'in' only for layer 0: keep inputs per layer
     // implicitly through pre (activations recomputed from pre).
-    electron_mlp(mlp, in, out, pre);
+    electron_mlp<Width>(mlp, in, out, pre);
     // reverse: g = d e / d(output of layer) starting with 1 at the single output.
     double* g = out;
     double* h = in;
@@ -489,7 +493,7 @@ __device__ void electron_mlp_reverse(const ElectronMLP& mlp, double* in, double*
         // through the activation of this layer
         if (mlp.activation[layer])
             for (int o = threadIdx.x; o < n_out; o += blockDim.x) {
-                const double z = pre[layer * max_electron_width + o], sig = 1.0 / (1.0 + exp(-z));
+                const double z = pre[layer * Width + o], sig = 1.0 / (1.0 + exp(-z));
                 g[o] *= mlp.scale[layer] * sig * (1.0 + z * (1.0 - sig));
             }
         __syncthreads();
@@ -508,17 +512,40 @@ __device__ void electron_mlp_reverse(const ElectronMLP& mlp, double* in, double*
     __syncthreads();
 }
 
+// Returns bytes, after allowing kernel that much dynamic shared memory when it is above the default 48 KB (0: none).
+template <class Kernel>
+size_t shared_bytes(Kernel kernel, size_t bytes)
+{
+    if (bytes > 48 * 1024 and cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)) != cudaSuccess)
+        throw std::runtime_error("MACEFixedPointCuda: cannot allow " + std::to_string(bytes) +
+                                 " bytes of shared memory for the electron readout reverse (channel width too large)");
+    return bytes;
+}
+
+// Shared memory (bytes) of the two electron readout reverse kernels below. Up to 48 KB (C <= 160) it is a static array
+// (as before stage 12: dynamic shared memory measured 0.7% slower per call at C = 128); above, from C = 192 on, it is
+// dynamic shared memory, and the launch raises the limit with cudaFuncAttributeMaxDynamicSharedMemorySize.
+constexpr size_t static_shared_limit = 48 * 1024;
+template <int C>
+constexpr size_t electron_mlpfield_reverse_bytes = (5 * 4 * C + (3 + max_mlp_layers) * electron_width<C>) * sizeof(double);
+template <int C>
+constexpr size_t electron_smoothdev_reverse_bytes = (6 * 4 * C + (3 + max_mlp_layers) * electron_width<C>) * sizeof(double);
+// the dynamic shared memory to launch with: 0 when the static array is used
+template <int C>
+constexpr size_t electron_mlpfield_reverse_shared =
+    electron_mlpfield_reverse_bytes<C> <= static_shared_limit ? 0 : electron_mlpfield_reverse_bytes<C>;
+template <int C>
+constexpr size_t electron_smoothdev_reverse_shared =
+    electron_smoothdev_reverse_bytes<C> <= static_shared_limit ? 0 : electron_smoothdev_reverse_bytes<C>;
+
 // OneBodyMLPFieldReadout reverse: rho_adj = rho0_adj = d e/d(rho + rho0) [N][4] (written), v_adj [N][F] (written),
 // H2_adj [N][4C] per-node layout [lm][u] as double, written in the backbone layout through hidden_index.
 template <int C>
-__global__ void electron_mlpfield_reverse(int N, int F, const float* H2, const double* rho, const double* rho0,
+__device__ __forceinline__ void electron_mlpfield_reverse_body(int N, int F, const float* H2, const double* rho, const double* rho0,
                                           const double* v, const double* q, const double* qb, const double* Vw,
                                           const double* vb, const double* Dq, const double* Dv, ElectronMLP mlp,
-                                          double* rho_adj, double* v_adj, double* H2_adj)
+                                          double* rho_adj, double* v_adj, double* H2_adj, double* qup, double* vup, double* h2, double* qbar, double* vbar, double* buf_a, double* buf_b, double* inv_adj, double* pre)
 {
-    __shared__ double qup[4 * C], vup[4 * C], h2[4 * C], buf_a[max_electron_width], buf_b[max_electron_width];
-    __shared__ double pre[max_mlp_layers * max_electron_width], inv_adj[max_electron_width];
-    __shared__ double qbar[4 * C], vbar[4 * C];
     const int i = blockIdx.x, u = threadIdx.x;
     for (int lm = 0; lm < 4; ++lm) {
         const double s = rho[size_t(i) * 4 + lm] + rho0[size_t(i) * 4 + lm];
@@ -541,7 +568,7 @@ __global__ void electron_mlpfield_reverse(int N, int F, const float* H2, const d
     }
     buf_a[u] = inv;
     __syncthreads();
-    electron_mlp_reverse(mlp, buf_a, buf_b, pre, inv_adj);
+    electron_mlp_reverse<electron_width<C>>(mlp, buf_a, buf_b, pre, inv_adj);
     const double ia = inv_adj[u];
     for (int lm = 0; lm < 4; ++lm) {
         H2_adj[size_t(i) * 4 * C + lm * C + u] = ia * sum[lm];
@@ -573,18 +600,43 @@ __global__ void electron_mlpfield_reverse(int N, int F, const float* H2, const d
     }
 }
 
+// Shared arrays: static up to 48 KB (C <= 160), else dynamic (electron_mlpfield_reverse_bytes<C> bytes), passed to the
+// inlined body as pointers.
+template <int C>
+__global__ void electron_mlpfield_reverse(int N, int F, const float* H2, const double* rho, const double* rho0,
+                                          const double* v, const double* q, const double* qb, const double* Vw,
+                                          const double* vb, const double* Dq, const double* Dv, ElectronMLP mlp,
+                                          double* rho_adj, double* v_adj, double* H2_adj)
+{
+    if constexpr (electron_mlpfield_reverse_bytes<C> <= static_shared_limit) {
+        __shared__ double qup[4 * C], vup[4 * C], h2[4 * C], buf_a[electron_width<C>], buf_b[electron_width<C>];
+        __shared__ double pre[max_mlp_layers * electron_width<C>], inv_adj[electron_width<C>];
+        __shared__ double qbar[4 * C], vbar[4 * C];
+        electron_mlpfield_reverse_body<C>(N, F, H2, rho, rho0, v, q, qb, Vw, vb, Dq, Dv, mlp, rho_adj, v_adj, H2_adj, qup, vup, h2, qbar, vbar, buf_a, buf_b, inv_adj, pre);
+    } else {
+        extern __shared__ double buffers[];
+        double* qup = buffers;
+        double* vup = qup + 4 * C;
+        double* h2 = vup + 4 * C;
+        double* qbar = h2 + 4 * C;
+        double* vbar = qbar + 4 * C;
+        double* buf_a = vbar + 4 * C;
+        double* buf_b = buf_a + electron_width<C>;
+        double* inv_adj = buf_b + electron_width<C>;
+        double* pre = inv_adj + electron_width<C>;
+        electron_mlpfield_reverse_body<C>(N, F, H2, rho, rho0, v, q, qb, Vw, vb, Dq, Dv, mlp, rho_adj, v_adj, H2_adj, qup, vup, h2, qbar, vbar, buf_a, buf_b, inv_adj, pre);
+    }
+}
+
 // SmoothDevReadout reverse: rho_adj [N][4] = d e/d rho (rho0_adj = -rho_adj), H2_adj [N][4C] per-node layout.
 // Channels whose |t_l=1| norm is exactly 0 get derivative 0 (torch gives NaN there); counted in zero_norms.
 template <int C>
-__global__ void electron_smoothdev_reverse(int N, const int* types, const float* H2, const double* rho,
+__device__ __forceinline__ void electron_smoothdev_reverse_body(int N, const int* types, const float* H2, const double* rho,
                                            const double* rho0, const double* scale, bool has_scale, double clamp,
                                            const double* upq, const double* nf, const double* nfb, const double* T,
                                            const double* Ws, const double* bs, ElectronMLP mlp, double eps,
-                                           double offset, double* rho_adj, double* H2_adj, int* zero_norms)
+                                           double offset, double* rho_adj, double* H2_adj, int* zero_norms, double* h, double* m, double* t, double* tbar, double* mbar, double* prod, double* buf_a, double* buf_b, double* in_adj, double* pre)
 {
-    __shared__ double h[4 * C], m[4 * C], t[4 * C], buf_a[max_electron_width], buf_b[max_electron_width];
-    __shared__ double pre[max_mlp_layers * max_electron_width], in_adj[max_electron_width];
-    __shared__ double tbar[4 * C], mbar[4 * C], prod[4 * C];
     const int i = blockIdx.x, u = threadIdx.x, z = types[i];
     const double inv_scale = has_scale ? 1.0 / fmax(scale[z], clamp) : 1.0;
     double delta[4];
@@ -625,12 +677,12 @@ __global__ void electron_smoothdev_reverse(int N, const int* types, const float*
     buf_a[C + u] = norm;
     __syncthreads();
     // raw and its input adjoint (seed 1 on raw), then scale by the gate (e = gate raw).
-    const double raw = electron_mlp(mlp, buf_a, buf_b)[0];
+    const double raw = electron_mlp<electron_width<C>>(mlp, buf_a, buf_b)[0];
     __syncthreads();
     buf_a[u] = scalar;
     buf_a[C + u] = norm;
     __syncthreads();
-    electron_mlp_reverse(mlp, buf_a, buf_b, pre, in_adj);
+    electron_mlp_reverse<electron_width<C>>(mlp, buf_a, buf_b, pre, in_adj);
     double d2 = 0;
     for (int lm = 0; lm < 4; ++lm) d2 += delta[lm] * delta[lm];
     const double root = sqrt(d2 + eps), gate = root - offset;
@@ -697,6 +749,36 @@ __global__ void electron_smoothdev_reverse(int N, const int* types, const float*
         for (int k = 0; k < C; ++k) acc += prod[u * C + k];
         if (root > 0) acc += raw * delta[u] / root;  // through the gate (0 at a zero deviation with eps = 0)
         rho_adj[size_t(i) * 4 + u] = acc * inv_scale;
+    }
+}
+
+// Shared arrays: static up to 48 KB (C <= 160), else dynamic (electron_smoothdev_reverse_bytes<C> bytes), passed to the
+// inlined body as pointers.
+template <int C>
+__global__ void electron_smoothdev_reverse(int N, const int* types, const float* H2, const double* rho,
+                                           const double* rho0, const double* scale, bool has_scale, double clamp,
+                                           const double* upq, const double* nf, const double* nfb, const double* T,
+                                           const double* Ws, const double* bs, ElectronMLP mlp, double eps,
+                                           double offset, double* rho_adj, double* H2_adj, int* zero_norms)
+{
+    if constexpr (electron_smoothdev_reverse_bytes<C> <= static_shared_limit) {
+        __shared__ double h[4 * C], m[4 * C], t[4 * C], buf_a[electron_width<C>], buf_b[electron_width<C>];
+        __shared__ double pre[max_mlp_layers * electron_width<C>], in_adj[electron_width<C>];
+        __shared__ double tbar[4 * C], mbar[4 * C], prod[4 * C];
+        electron_smoothdev_reverse_body<C>(N, types, H2, rho, rho0, scale, has_scale, clamp, upq, nf, nfb, T, Ws, bs, mlp, eps, offset, rho_adj, H2_adj, zero_norms, h, m, t, tbar, mbar, prod, buf_a, buf_b, in_adj, pre);
+    } else {
+        extern __shared__ double buffers[];
+        double* h = buffers;
+        double* m = h + 4 * C;
+        double* t = m + 4 * C;
+        double* tbar = t + 4 * C;
+        double* mbar = tbar + 4 * C;
+        double* prod = mbar + 4 * C;
+        double* buf_a = prod + 4 * C;
+        double* buf_b = buf_a + electron_width<C>;
+        double* in_adj = buf_b + electron_width<C>;
+        double* pre = in_adj + electron_width<C>;
+        electron_smoothdev_reverse_body<C>(N, types, H2, rho, rho0, scale, has_scale, clamp, upq, nf, nfb, T, Ws, bs, mlp, eps, offset, rho_adj, H2_adj, zero_norms, h, m, t, tbar, mbar, prod, buf_a, buf_b, in_adj, pre);
     }
 }
 

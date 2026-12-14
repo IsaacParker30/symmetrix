@@ -23,7 +23,7 @@ __host__ __device__ inline size_t message_row(int lme,int node,int nodes,int lay
 struct LocalEdge {float Y[16],u;int knot,sender;};
 // Like Polar's k_Phi1, one block owns each receiver and one thread each channel.
 // Read the already-tested geometry; evaluate radial values inside aggregation.
-// C: the channel width (64 or 128; one thread per channel). The default keeps the LSC/VQ instantiations.
+// C: the channel width (a multiple of 32 up to 256; one thread per channel). The default keeps the LSC/VQ instantiations.
 template<int Layer,bool Mixed,bool Ghosts=false,int C=local_channels>
 __global__ void __launch_bounds__(C) local_convolution(
     int N,const int* starts,const int* edge_order,const int* senders,
@@ -32,7 +32,7 @@ __global__ void __launch_bounds__(C) local_convolution(
     const float* up,float* message,int input_nodes=0)
 {
     using Conv=LocalConvolution<Layer>;
-    constexpr int F=Conv::paths*C,Batch=64;
+    constexpr int F=Conv::paths*C,Batch=C<64?C:64;
     static_assert(C>=Batch,"local_convolution stages one edge per thread");
     __shared__ LocalEdge staged[Batch];
     const int node=blockIdx.x,channel=threadIdx.x;

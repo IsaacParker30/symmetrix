@@ -25,7 +25,8 @@ The exporter recognises a `FixedPointCore` model and refuses anything it does no
 - update blocks `OneBodyVariableUpdate` (affine) and `OneBodyScaledNonLinearUpdate` (with `MLPNonLinearity`),
   with `BiasedLinearPotentialEmbedding`;
 - electron readouts `OneBodyMLPFieldReadout`, `SmoothDevReadout` (with `ZeroOffsetScalarNormReadout`), or none;
-- 64 or 128 channels, density and feature max_l 1, `mixed_periodic` boundaries.
+- Channel width C any multiple of 32 from 32 to 256 (checked: 32, 64, 96, 128, 256), density and feature max_l 1,
+  `mixed_periodic` boundaries.
 
 ## 2. ASE
 
@@ -102,7 +103,7 @@ Newton-GMRES solve takes 15–50 operator products; the graphene (non-linear upd
 - Forces only: no stress or virial (as mace-tools FixedPoint), so no NPT.
 - Constant charge or constant Fermi level; pbc `T T T` or `T T F`; no open clusters.
 - One GPU, one MPI process; the graph is built on the GPU in `cuda/kk`, on the host in `cuda`.
-- 64 and 128 channels only (other widths: TODO).
+- Channel widths: multiples of 32 from 32 to 256 (the GPU kernels run one thread per channel).
 - The ions graphene model is outside its training data for net-charged frames beyond the training set (e.g. +-2 e
   or large sheets): the solve may diverge or find an unphysical fixed point. This is model behaviour, also in
   mace-tools.
@@ -114,7 +115,7 @@ potential embeddings, `ShallowNonLinearity`, `SkipMLPLinearity`, `ManyBodyUpdate
 `formal` / `lsc` / `local` charge baselines, `PerAtomFormalChargesBlock`, other interaction blocks), quadrupole
 features, open clusters, stress, multi-GPU / MPI, a CPU evaluator and mesh, extended-Lagrangian propagation of rho
 and lambda in MD, a deflation or coarse-space preconditioner for metals (block-Jacobi does not help: the slow modes
-of Cu are ~150 collective outlier eigenvalues), other channel widths.
+of Cu are ~150 collective outlier eigenvalues), channel widths that are not multiples of 32 or above 256.
 
 ## 7. Credits
 

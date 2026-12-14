@@ -26,6 +26,12 @@ struct LSCCudaArray {
     void* data();
 };
 
+// The channel widths C of the hidden features the CUDA backbone kernels are instantiated for: every multiple of 32
+// from 32 to 256 (one thread per channel, whole warps). LSC and VQ exports are 128 wide; FixedPoint models any of these.
+constexpr int cuda_channel_step=32;
+constexpr int cuda_max_channels=256;
+constexpr bool supported_cuda_channels(long C){return C>=cuda_channel_step and C<=cuda_max_channels and C%cuda_channel_step==0;}
+
 struct LSCCudaParameters {
     std::string precision;
     int num_elements = 0, num_channels = 0, num_interactions = 0, num_knots = 0;

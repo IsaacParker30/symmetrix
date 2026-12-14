@@ -49,13 +49,17 @@ LSCCudaArray host_array(const LSCCudaArray& metadata)
     return out;
 }
 
-// The channel widths the CUDA backbone kernels are instantiated for (one thread per channel). LSC and VQ use 128;
-// FixedPoint models are 64 or 128 wide. Calls f(std::integral_constant<int, C>).
+// Calls f(std::integral_constant<int, C>) for the run-time channel width C: every multiple of 32 from 32 to 256 is
+// instantiated (supported_cuda_channels, mace_lsc_cuda.hpp; one thread per channel). LSC and VQ use 128.
+template<class F,int... K> void with_channels_impl(int C,F&& f,std::integer_sequence<int,K...>)
+{
+    const bool found=((C==(K+1)*cuda_channel_step?(f(std::integral_constant<int,(K+1)*cuda_channel_step>{}),true):false) or ...);
+    if(not found)throw std::invalid_argument("MACELSCCuda: unsupported channel width "+std::to_string(C)+
+                                             " (the CUDA backbone supports multiples of 32 from 32 to 256)");
+}
 template<class F> void with_channels(int C,F&& f)
 {
-    if(C==128)f(std::integral_constant<int,128>{});
-    else if(C==64)f(std::integral_constant<int,64>{});
-    else throw std::invalid_argument("MACELSCCuda: unsupported channel width "+std::to_string(C)+" (the CUDA backbone supports 64 and 128)");
+    with_channels_impl(C,std::forward<F>(f),std::make_integer_sequence<int,cuda_max_channels/cuda_channel_step>{});
 }
 
 // Device state of one evaluator: stream, cuBLAS handle, uploaded parameters and named workspace buffers.

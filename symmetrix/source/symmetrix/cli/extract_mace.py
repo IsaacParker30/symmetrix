@@ -57,7 +57,8 @@ def main():
         nargs=4,
         metavar=("NUM_SCF_STEPS", "MIXING", "TOLERANCE", "CONSTANT_CHARGE"),
         help="FixedPoint models only: the unrolled-loop defaults to record in the JSON, e.g. "
-        "100 0.1 1e-7 true (otherwise the native mace-tools defaults 200 0.1 1e-7 true).",
+        "100 0.1 1e-7 true (otherwise 200 0.1 1e-7 true, the mace-tools training stage-3 loop; the checkpoint stores none of these, and the "
+        "mace-tools library defaults are 100 0.25 1e-6).",
     )
     parser.add_argument("--output", "-o", help="Output filename.")
     args = parser.parse_args()

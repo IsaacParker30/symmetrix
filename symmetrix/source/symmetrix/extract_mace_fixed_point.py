@@ -48,13 +48,13 @@ with torch.serialization.safe_globals([slice]):
 
 # the CUDA backbone instantiates every multiple of 32 from 32 to 256 (supported_cuda_channels, mace_lsc_cuda.hpp)
 SUPPORTED_CHANNELS = tuple(range(32, 257, 32))
-NATIVE_SCF_DEFAULTS = {
+DEFAULT_SCF_SETTINGS = {
     "num_scf_steps": 200,
     "mixing": 0.1,
     "tolerance": 1e-7,
     "constant_charge": True,
     "initial_density": "local_guess",
-    "source": "native default (not stored in the model)",
+    "source": "exporter default (the mace-tools training stage-3 loop; not stored in the model, not the mace-tools library defaults 100 / 0.25 / 1e-6)",
 }
 # Constants of SmoothDevReadout (mace-tools field_blocks.py), asserted against the module in _check_smooth_dev_constants.
 SMOOTH_DEV_GATE_EPSILON = 1e-10
@@ -290,8 +290,11 @@ def validate_fixed_point_architecture(model):
     _require(fd.density_basis.max_l == 1 and fd.feature_basis.max_l == 1, "density and feature max_l must be 1")
     _require(fd.feature_basis.normalize == "receiver", "feature normalisation must be 'receiver'")
     _require(fd.density_basis.normalize == "multipoles", "density normalisation must be 'multipoles'")
+    self_field = fd.non_periodic_correction_terms.self_field
     _require(
-        not bool(getattr(fd.non_periodic_correction_terms.self_field, "quadrupole_feature_corrections", False)),
+        # graph_longrange stores the option as include_quadrupole_corrections; also refuse the constructor name.
+        not any(bool(getattr(self_field, name, False))
+                for name in ("include_quadrupole_corrections", "quadrupole_feature_corrections")),
         "quadrupole feature corrections are not supported",
     )
     _require(fd.pbc_handling == "mixed_periodic", f"feature pbc_handling must be 'mixed_periodic'; found {fd.pbc_handling!r}")
@@ -524,7 +527,8 @@ def extract_mace_data_fixed_point(
     scf_defaults=None,
 ):
     """Export a supported FixedPoint model. scf_defaults: optional dict of the unrolled-loop defaults (num_scf_steps,
-    mixing, tolerance, constant_charge) recorded as a user setting; otherwise the native mace-tools defaults."""
+    mixing, tolerance, constant_charge) recorded as a user setting; otherwise DEFAULT_SCF_SETTINGS (200, 0.1, 1e-7, constant charge: the mace-tools
+    training stage-3 loop; the checkpoint stores none of these, and the mace-tools library defaults are 100, 0.25, 1e-6)."""
     sections = validate_fixed_point_architecture(model)
     if any(not torch.isfinite(p).all() for p in model.parameters()):
         raise ValueError("Invalid FixedPoint model: nonfinite learned parameters")
@@ -546,9 +550,9 @@ def extract_mace_data_fixed_point(
     indices = output["source_element_indices"]
     sources, mixer = _local_parameters(model, sections, indices)
     if scf_defaults is None:
-        defaults = dict(NATIVE_SCF_DEFAULTS)
+        defaults = dict(DEFAULT_SCF_SETTINGS)
     else:
-        defaults = dict(NATIVE_SCF_DEFAULTS)
+        defaults = dict(DEFAULT_SCF_SETTINGS)
         defaults.update(scf_defaults)
         defaults["source"] = "user setting (exporter option)"
     _require(0 < float(defaults["mixing"]) <= 1, "the mixing parameter must satisfy 0 < mixing <= 1")

@@ -46,7 +46,7 @@ const char *const keywords[] = {"float32-mixed", "solver", "ensemble", "total_ch
                                 "max_newton", "damped_start_steps", "damped_start_mixing", "mixing",
                                 "num_scf_steps", "scf_tolerance", "initial_density", "warm_start", "warm_extrapolation", "head_precision", "krylov_precision", "update_jacobian_precision", "force_gemm_precision",
                                 "mesh_spacing", "mesh_order", "field", "fixed_charge_elements",
-                                "fixed_charge_property", "density_output", "on_failure"};
+                                "fixed_charge_property", "density_output", "on_failure", "require_fixed_charge_mask"};
 
 bool is_keyword(const char *word)
 {
@@ -139,6 +139,7 @@ void PairSymmetrixMACEFixedPoint::settings(int narg, char **arg)
   fixed_elements.clear();
   fixed_property.clear();
   density_output = false;
+  require_fixed_charge_mask = true;
   bool loop_options = false;
   for (int i = 0; i < narg; ++i) {
     auto need = [&](int count, const char *what) {
@@ -271,6 +272,9 @@ void PairSymmetrixMACEFixedPoint::settings(int narg, char **arg)
     } else if (strcmp(arg[i], "density_output") == 0) {
       need(1, "yes or no");
       density_output = utils::logical(FLERR, arg[++i], false, lmp);
+    } else if (strcmp(arg[i], "require_fixed_charge_mask") == 0) {
+      need(1, "yes or no");
+      require_fixed_charge_mask = utils::logical(FLERR, arg[++i], false, lmp);
     } else if (strcmp(arg[i], "on_failure") == 0) {
       need(1, "error or warn");
       const std::string value = arg[++i];
@@ -424,6 +428,10 @@ void PairSymmetrixMACEFixedPoint::init_style()
       error->all(FLERR, "symmetrix/mace/fixedpoint density_output yes needs fix ID all property/atom d_p00 d_p1m1 "
                         "d_p10 d_p11 (rho) and/or d_dp00 d_dp1m1 d_dp10 d_dp11 (rho - rho0)");
   }
+  if (gpu->model.fix_monopoles && fixed_elements.empty() && fixed_property.empty() && require_fixed_charge_mask)
+    error->all(FLERR, "symmetrix/mace/fixedpoint: the model freezes masked monopoles (fix_monopoles); give "
+                      "fixed_charge_elements or fixed_charge_property (or require_fixed_charge_mask no to run with "
+                      "nothing frozen)");
   if (gpu->model.fix_monopoles && fixed_elements.empty() && fixed_property.empty() && comm->me == 0)
     error->warning(FLERR, "symmetrix/mace/fixedpoint: the model freezes masked monopoles (fix_monopoles) but "
                           "neither fixed_charge_elements nor fixed_charge_property is set: nothing is frozen");

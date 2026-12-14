@@ -34,6 +34,8 @@ void MACEFixedPointCuda::set_structure(std::span<const double>, const std::array
 void MACEFixedPointCuda::solve() { not_built(); }
 void MACEFixedPointCuda::compute_forces() { not_built(); }
 void MACEFixedPointCuda::set_warm_start(std::span<const double>, std::span<const double>) { not_built(); }
+void MACEFixedPointCuda::set_initial_density(std::span<const double>) { not_built(); }
+FixedPointUnrolledHistory MACEFixedPointCuda::unrolled_history() const { not_built(); }
 double MACEFixedPointCuda::compute_energy_forces_device_graph(std::span<const int>, const int*, int, const int*,
                                                               const int*, const double*, std::span<const double>,
                                                               const std::array<double, 9>&, const std::array<bool, 3>&,
@@ -73,8 +75,8 @@ FixedPointCudaMesh::FixedPointCudaMesh(const FixedPointMeshParameters&, double m
 FixedPointCudaMesh::~FixedPointCudaMesh() = default;
 void FixedPointCudaMesh::set_geometry(const double*, int, const std::array<double, 9>&, const std::array<bool, 3>&,
                                       unsigned long long, CUstream_st*) { not_built(); }
-void FixedPointCudaMesh::apply(const double*, double*, CUstream_st*) { not_built(); }
-void FixedPointCudaMesh::apply_transpose(const double*, double*, CUstream_st*) { not_built(); }
+void FixedPointCudaMesh::apply(const double*, double*, CUstream_st*, bool) { not_built(); }
+void FixedPointCudaMesh::apply_transpose(const double*, double*, CUstream_st*, bool) { not_built(); }
 void FixedPointCudaMesh::position_vjp(const double*, const double*, double*, bool, CUstream_st*) { not_built(); }
 std::vector<double> FixedPointCudaMesh::apply_host(std::span<const double>, std::span<const double>,
                                                    const std::array<double, 9>&, const std::array<bool, 3>&)

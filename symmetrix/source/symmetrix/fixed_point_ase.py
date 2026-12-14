@@ -32,7 +32,8 @@ class MACEFixedPoint(Calculator):
         loop (constant charge with renormalisation and the clamped Fermi-level update, or constant Fermi level), with
         forces by the reverse sweep through every step (the mace-tools use_autograd_forces forces).
     ensemble: 'charge' or 'fermi' or None
-        Constant total charge or constant Fermi level; None: the model's training ensemble.
+        Constant total charge or constant Fermi level; None: the exported scf_defaults.constant_charge (constant charge
+        unless set with --scf-defaults at export; the checkpoint does not record the ensemble).
     total_charge: float or None
         Constant charge (e). None: ``atoms.info["total_charge"]``, else 0.
     fermi_level: float or None
@@ -42,12 +43,16 @@ class MACEFixedPoint(Calculator):
         None: the model's fermi_level_offset.
     fixed_charge_mask_key: str
         ``atoms.arrays`` key of the 0/1 per-atom mask of monopoles frozen at their formal charge (fix_monopoles
-        models; warns once if missing).
+        models).
+    require_fixed_charge_mask: bool
+        True (default): a fix_monopoles model without the mask raises ValueError, as the mace-tools calculator does.
+        False: run with nothing frozen (warns once).
     external_field: 3 floats or None
         Uniform field (V/A). None: ``atoms.info["external_field"]``, else zero.
     tol, gmres_restart, max_iterations, max_newton, adjoint_tol:
-        Newton stops at |r| <= tol |r(rho0, mu_start)|; GMRES restart length, iteration budget (all Newton steps),
-        Newton step limit; the adjoint solve stops at |J^T lambda - dE/dy| <= adjoint_tol |dE/dy| (None: tol).
+        Newton stops at |r| <= tol |r(rho0, mu_start)|; GMRES restart length, iteration budget (all Newton steps
+        of one start: warm, damped and cold each get the full budget), Newton step limit; the adjoint solve stops
+        at |J^T lambda - dE/dy| <= adjoint_tol |dE/dy| (None: tol).
     mixing, num_scf_steps, scf_tolerance, initial_density:
         Unrolled-mode loop settings (None: the model's scf_defaults): mixing alpha (0 < alpha <= 1), the mace-tools
         num_scf_steps (the loop runs at most num_scf_steps - 1 steps; >= 2), the stop tolerance on the mean absolute
@@ -55,7 +60,13 @@ class MACEFixedPoint(Calculator):
         every call until changed. The gmres solver ignores them (and says so once).
     warm_start: bool
         Start the fixed point and the adjoint from the previous call's solution when the atoms (count and species),
-        ensemble and mask are unchanged. Falls back to a cold start if the warm start fails.
+        ensemble and mask are unchanged and the structure is close to the previous one (see
+        warm_start_max_displacement). Falls back to a cold start if the warm start fails.
+    warm_start_max_displacement: float
+        Largest change (Angstrom) of any atom position (minimum image along periodic directions) or cell entry since
+        the previous call for which a warm start is used (default 0.5). A larger change, e.g. the next frame of a
+        dataset, starts cold and restarts the extrapolation history, as mace-tools starts every call cold (a warm
+        start far from the solution can reach another root of the non-linear update models).
     warm_extrapolation_order: int
         With warm_start: -1 the previous solution; k >= 0 (default 2) Kolafa's always-stable predictor of order k over
         the last k + 2 solutions (MD trajectories; J. Kolafa, J. Comput. Chem. 25, 335 (2004)).
@@ -91,9 +102,10 @@ class MACEFixedPoint(Calculator):
 
     def __init__(self, model_file, dtype="float32", solver="gmres", ensemble=None, total_charge=None,
                  fermi_level=None, fermi_level_start=None, fixed_charge_mask_key="fixed_charge_mask",
-                 external_field=None, tol=1e-8, gmres_restart=100, max_iterations=1000, max_newton=10,
-                 adjoint_tol=None, mixing=None, num_scf_steps=None, scf_tolerance=None, initial_density=None,
-                 warm_start=True, warm_extrapolation_order=2, head_precision=None, krylov_precision="float32",
+                 require_fixed_charge_mask=True, external_field=None, tol=1e-8, gmres_restart=100,
+                 max_iterations=1000, max_newton=10, adjoint_tol=None, mixing=None, num_scf_steps=None,
+                 scf_tolerance=None, initial_density=None, warm_start=True, warm_extrapolation_order=2,
+                 warm_start_max_displacement=0.5, head_precision=None, krylov_precision="float32",
                  update_jacobian_precision="float32", force_gemm_precision="float32", mesh_spacing=None,
                  mesh_order=None, **kwargs):
         super().__init__(**kwargs)
@@ -121,6 +133,7 @@ class MACEFixedPoint(Calculator):
         self.fermi_level = fermi_level
         self.fermi_level_start = fermi_level_start
         self.fixed_charge_mask_key = fixed_charge_mask_key
+        self.require_fixed_charge_mask = require_fixed_charge_mask
         self.external_field = external_field
         self.tol = tol
         self.gmres_restart = gmres_restart
@@ -133,6 +146,7 @@ class MACEFixedPoint(Calculator):
         self.initial_density = initial_density
         self.warm_start = warm_start
         self.warm_extrapolation_order = warm_extrapolation_order
+        self.warm_start_max_displacement = warm_start_max_displacement
         self.head_precision = head_precision
         self.krylov_precision = krylov_precision
         self.update_jacobian_precision = update_jacobian_precision
@@ -141,6 +155,7 @@ class MACEFixedPoint(Calculator):
         self.mesh_order = mesh_order
         self._last_inputs = None
         self._last_atoms_key = None
+        self._last_geometry = None
         self._evaluated = False
         self._warned = set()
 
@@ -228,6 +243,26 @@ class MACEFixedPoint(Calculator):
         if key not in self._warned:
             self._warned.add(key)
             warnings.warn(message, stacklevel=3)
+
+    def _near_last_geometry(self, atoms):
+        """True when no position (minimum image along periodic directions) or cell entry moved by more than
+        warm_start_max_displacement since the last evaluation."""
+        limit = float(self.warm_start_max_displacement)
+        if not limit >= 0.0:
+            raise ValueError("warm_start_max_displacement must be >= 0")
+        if self._last_geometry is None:
+            return False
+        last_positions, last_cell = self._last_geometry
+        cell = atoms.cell.array
+        if last_positions.shape != atoms.positions.shape or np.abs(cell - last_cell).max() > limit:
+            return False
+        delta = atoms.positions - last_positions
+        periodic = np.asarray(atoms.pbc, dtype=bool)
+        if periodic.any():
+            fractional = np.linalg.solve(cell.T, delta.T).T
+            fractional[:, periodic] -= np.round(fractional[:, periodic])
+            delta = fractional @ cell
+        return bool(np.abs(delta).max(initial=0.0) <= limit)
 
     # ---- evaluator settings ----
     def _configure(self, ensemble, charge, fermi):
@@ -322,6 +357,10 @@ class MACEFixedPoint(Calculator):
         mask = self._mask(a)
         ev = self.evaluator
         if ev.model.fix_monopoles and mask is None:
+            if self.require_fixed_charge_mask:
+                raise ValueError(f"the model freezes the monopoles of masked atoms (fix_monopoles) but atoms.arrays "
+                                 f"has no '{self.fixed_charge_mask_key}' (set require_fixed_charge_mask=False to run "
+                                 f"with nothing frozen)")
             self._warn_once("no_mask", f"the model freezes the monopoles of masked atoms (fix_monopoles) but "
                                        f"atoms.arrays has no '{self.fixed_charge_mask_key}': nothing is frozen")
         if ev.model.fix_monopoles and mask is not None and mask.all() and ensemble == "charge":
@@ -331,9 +370,12 @@ class MACEFixedPoint(Calculator):
                                               f"requested total charge {charge:g} cannot be reached")
         self._configure(ensemble, charge, fermi)
         unrolled = self.solver == "unrolled"
-        # Warm start only for the same atoms (count and species), ensemble and mask.
+        # Warm start only for the same atoms (count and species), ensemble and mask, and a nearby structure.
         atoms_key = (numbers.tobytes(), ensemble, mask_key)
-        warm = bool(self.warm_start) and atoms_key == self._last_atoms_key and not unrolled
+        warm = (bool(self.warm_start) and atoms_key == self._last_atoms_key and not unrolled
+                and self._near_last_geometry(a))
+        if not warm and not unrolled:
+            ev.set_warm_start(np.zeros(0), np.zeros(0))  # cold: restart the extrapolation history
         ev.warm_start = warm
         ev.warm_start_adjoint = warm
         if not isinstance(self.warm_extrapolation_order, (int, np.integer)) or not -1 <= self.warm_extrapolation_order <= 6:
@@ -366,4 +408,5 @@ class MACEFixedPoint(Calculator):
                           f"converged {res['adjoint_converged']}); returning the last iterate", stacklevel=2)
         self._last_inputs = inputs
         self._last_atoms_key = atoms_key
+        self._last_geometry = (a.positions.copy(), a.cell.array.copy())
         self._evaluated = True

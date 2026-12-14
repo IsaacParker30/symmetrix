@@ -132,7 +132,7 @@ public:
     double fermi_level = 0.0;            // constant Fermi level
     double fermi_level_start = NAN;      // constant charge: start value of mu (NaN: the model's fermi_level_offset)
     double tol = 1e-8;                   // |r| <= tol |r(rho0, mu_start)|
-    int gmres_restart = 100, max_iterations = 1000, max_newton = 10;
+    int gmres_restart = 100, max_iterations = 1000, max_newton = 10;  // max_iterations: GMRES budget of each start's Newton solve
     int damped_start_steps = -1;         // damped mixing steps before Newton; -1: 10 (non-linear family) or 0 (affine)
     double damped_start_mixing = 0.1;
     double mesh_spacing = 0.8;           // feature and Coulomb meshes (Angstrom, B-spline order)

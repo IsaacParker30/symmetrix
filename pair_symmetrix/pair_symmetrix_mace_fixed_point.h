@@ -78,6 +78,7 @@ class PairSymmetrixMACEFixedPoint : public Pair {
   std::string fixed_property;               // fixed_charge_property keyword (i_name of fix property/atom)
   // density_output: rho and rho - rho0 per atom into fix property/atom d_p00.. / d_dp00.. (as symmetrix/mace/vq).
   bool density_output = false;
+  bool require_fixed_charge_mask = true;  // require_fixed_charge_mask keyword
   std::array<int, 4> p_index{-1, -1, -1, -1}, dp_index{-1, -1, -1, -1};
   std::vector<int> species, fixed_type;     // per LAMMPS type: model species index, frozen monopole (0/1)
   std::vector<std::string> type_elements;   // per LAMMPS type: element from pair_coeff (fixed_type set in init_style)

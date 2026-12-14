@@ -21,14 +21,16 @@ Syntax
   fixed-point residual, forces by one adjoint GMRES solve. ``unrolled``: the exact replica of the mace-tools damped
   loop (constant charge with renormalisation and the clamped Fermi-level update, or constant Fermi level; float64),
   forces by the reverse sweep through every step (the mace-tools ``use_autograd_forces`` forces). No warm start.
-* ``ensemble charge | fermi`` (default: the model's training ensemble): constant total charge or constant Fermi
+* ``ensemble charge | fermi`` (default: the exported
+  ``scf_defaults.constant_charge``, i.e. charge unless ``--scf-defaults`` said otherwise; the checkpoint does not
+  record the ensemble): constant total charge or constant Fermi
   level.
 * ``total_charge Q`` (e, default 0; constant charge), ``fermi_level mu`` (V; required for constant Fermi level),
   ``fermi_level_start mu0`` (constant charge: the first step's Fermi level; default the model's
   ``fermi_level_offset``).
 * ``tol t`` (default 1e-8): stop when the residual is ``t`` times the residual of the starting density (the local
   guess and ``mu0``). ``adjoint_tol t`` (default ``tol``): the same for the adjoint solve.
-* ``gmres_restart m`` (default 100), ``max_iterations n`` (default 1000; total GMRES iterations per solve),
+* ``gmres_restart m`` (default 100), ``max_iterations n`` (default 1000; total GMRES iterations of each start's Newton solve),
   ``max_newton k`` (default 10).
 * ``damped_start_steps s`` (default -1: 10 for the non-linear update family, 0 for the affine one) and
   ``damped_start_mixing a`` (default 0.1): damped mixing steps from the cold start before Newton.
@@ -52,7 +54,9 @@ Syntax
   electrostatic features and the Coulomb energy. Highly charged systems may need a finer mesh.
 * ``field Ex Ey Ez``: uniform external field in V/Angstrom (default zero).
 * ``fixed_charge_elements El1 El2 ...`` or ``fixed_charge_property i_name``: freeze the monopoles of these atoms
-  (models trained with ``fix_monopoles``), as ``symmetrix/mace/vq``.
+  (models trained with ``fix_monopoles``), as ``symmetrix/mace/vq``. A ``fix_monopoles`` model needs one of the
+  two (an error otherwise, as in the mace-tools calculator) unless ``require_fixed_charge_mask no`` is given, which
+  runs with nothing frozen.
 * ``density_output yes/no`` (default no): write rho (``d_p00 d_p1m1 d_p10 d_p11``) and rho - rho0
   (``d_dp00 ...``) into ``fix property/atom`` per-atom values each step, as ``symmetrix/mace/vq``.
 * ``on_failure error | warn`` (default error): what to do when the solve or the adjoint does not converge. With

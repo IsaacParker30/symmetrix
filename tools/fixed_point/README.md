@@ -41,12 +41,18 @@ atoms.info["external_field"] = (0.0, 0.0, 0.0)          # V/A, default zero
 
 - `solver`: `"gmres"` (default; Newton steps with GMRES) or `"unrolled"` (the mace-tools loop; `mixing`,
   `num_scf_steps`, `scf_tolerance`, `initial_density` = `"local_guess"` or an [N, 4] array).
-- `ensemble`: `"charge"` or `"fermi"` (default: the model's training ensemble); `fermi_level`,
+- `ensemble`: `"charge"` or `"fermi"` (default: `scf_defaults.constant_charge` from the export, i.e. `"charge"` unless
+  `--scf-defaults` said otherwise; the checkpoint does not record the ensemble); `fermi_level`,
   `fermi_level_start` (default: the model's `fermi_level_offset`).
 - `tol` (1e-8): Newton stops at |r| <= tol |r(rho0, mu_start)|; `adjoint_tol` (default `tol`); `gmres_restart`
   (100), `max_iterations` (1000), `max_newton` (10).
 - `warm_start` (True) and `warm_extrapolation_order` (2: Kolafa's predictor over the last 4 solutions; -1: the
-  previous solution).
+  previous solution). `warm_start_max_displacement` (0.5 A): a call whose atoms or cell moved further than this since
+  the previous call starts cold and restarts the history (e.g. the frames of a dataset; a warm start far from the
+  solution can reach another root of the graphene models).
+- `require_fixed_charge_mask` (True): a `fix_monopoles` model without `atoms.arrays["fixed_charge_mask"]` raises, as
+  in mace-tools; False runs with nothing frozen. LAMMPS: `fixed_charge_elements` / `fixed_charge_property` are
+  required unless `require_fixed_charge_mask no`.
 - `krylov_precision` (`"float32"`): precision of the field-feature mesh inside the GMRES products. Newton
   residuals stay float64 and the adjoint is refined against a float64 residual, so results stay at the tolerance.
   `"float64"` gives the all-float64 solver.
@@ -76,7 +82,7 @@ thermo_style custom step temp pe etotal c_fp[1] c_fp[2] c_fp[3] c_fp[4] c_fp[5] 
 Run with `lmp -k on g 1 -sf kk -pk kokkos newton on neigh half -in in.md` (one MPI process, one GPU). The keywords
 match the ASE options (`solver`, `ensemble`, `total_charge`, `fermi_level`, `tol`, `warm_extrapolation`,
 `krylov_precision`, `update_jacobian_precision`, `force_gemm_precision`, `mesh_spacing`, `mesh_order`, `field`, `fixed_charge_elements` / `fixed_charge_property`,
-`density_output`, `on_failure`, the unrolled-loop settings); see `pair_symmetrix/pair_symmetrix_mace_fixed_point.rst`.
+`density_output`, `on_failure`, `require_fixed_charge_mask`, the unrolled-loop settings); see `pair_symmetrix/pair_symmetrix_mace_fixed_point.rst`.
 `c_fp[1..3]` total dipole (e A), `c_fp[4]` Fermi level (V), `c_fp[5]` forward GMRES iterations, `c_fp[6]` adjoint
 GMRES iterations, `c_fp[7]` Newton steps (unrolled: loop steps). With `density_output yes` the per-atom density
 (`d_p00 d_p1m1 d_p10 d_p11`) and rho - rho0 (`d_dp00 ...`) go into `fix property/atom` values, as for the VQ pair

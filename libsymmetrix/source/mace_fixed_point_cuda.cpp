@@ -1253,6 +1253,7 @@ void MACEFixedPointCuda::solve()
         // Newton from the iterate in y (residual r, norm); returns the status. y and r may be swapped.
         double norm = 0.0;
         auto newton = [&]() -> std::string {
+            total_iterations = 0;  // each start (warm, damped, cold) gets the full GMRES budget
             norm = norm_device(r, n);
             double eta = eta_max;
             for (int step = 0;; ++step) {

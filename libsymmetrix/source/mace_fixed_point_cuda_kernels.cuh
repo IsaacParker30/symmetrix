@@ -15,6 +15,7 @@ struct MLPDevice {
     int in[max_mlp_layers] = {}, out[max_mlp_layers] = {}, activation[max_mlp_layers] = {};
     double scale[max_mlp_layers] = {};
     const double* weights[max_mlp_layers] = {};
+    const float* weights32[max_mlp_layers] = {};  // float32 copies (tangent streams of nonlinear_update_mixed)
 };
 
 __device__ __forceinline__ double warp_sum(double value)
@@ -231,6 +232,83 @@ __global__ void nonlinear_update(int N, int F, const int* types, const double* v
     }
 }
 
+// nonlinear_update with the F tangent streams (the Jacobian A) in float32 and the value stream (U, hence the Newton
+// residual) in float64 (stage 13: the float64 kernel is bound by the float64 rate of consumer GPUs, 9 streams of
+// MLP products per atom). A only steers GMRES and the adjoint, whose refinement residual uses the float64 U path
+// derivatives through A: float32-accurate A changes forces at the 1e-7 relative level. Dynamic shared memory:
+// 2 width doubles + 2 F width floats.
+template <int C, class T>
+__global__ void nonlinear_update_mixed(int N, int F, const int* types, const double* v, const T* Lx, const double* Wz,
+                                       MLPDevice mlp, const double* A_skip, const double* c_skip, const double* Rs,
+                                       double* U, double* A)
+{
+    extern __shared__ double buffers[];
+    __shared__ double shared[4 * C / 32];
+    const int i = blockIdx.x, u = threadIdx.x, z = types[i];
+    const int width = mlp.layers > 0 ? mlp.max_width : C;
+    double* in = buffers;
+    double* out = buffers + width;
+    float* tin = reinterpret_cast<float*>(buffers + 2 * width);
+    float* tout = tin + size_t(F) * width;
+    const double* vi = v + size_t(i) * F;
+    {
+        double m0 = double(Lx[hidden_index(N, C, i, 0, u)]);
+        for (int j = 0; j < F; ++j) {
+            const double w = Wz[(size_t(z) * F + j) * 4 * C + u];
+            m0 += vi[j] * w;
+            tin[j * width + u] = float(w);
+        }
+        in[u] = m0;
+    }
+    __syncthreads();
+    for (int layer = 0; layer < mlp.layers; ++layer) {
+        const int n_in = mlp.in[layer], n_out = mlp.out[layer];
+        const double* W = mlp.weights[layer];
+        const float* W32 = mlp.weights32[layer];
+        for (int o = threadIdx.x; o < n_out; o += blockDim.x) {
+            double acc = 0;
+            for (int k = 0; k < n_in; ++k) acc += in[k] * W[size_t(k) * n_out + o];
+            out[o] = acc;
+            for (int s = 0; s < F; ++s) {
+                float t = 0;
+                for (int k = 0; k < n_in; ++k) t += tin[s * width + k] * W32[size_t(k) * n_out + o];
+                tout[s * width + o] = t;
+            }
+            if (mlp.activation[layer]) {
+                const double zv = acc, sig = 1.0 / (1.0 + exp(-zv)), scale = mlp.scale[layer];
+                const float derivative = float(scale * sig * (1.0 + zv * (1.0 - sig)));
+                out[o] = scale * zv * sig;
+                for (int s = 0; s < F; ++s) tout[s * width + o] *= derivative;
+            }
+        }
+        __syncthreads();
+        double* swap = in;
+        in = out;
+        out = swap;
+        float* tswap = tin;
+        tin = tout;
+        tout = tswap;
+    }
+    double r[4];
+    for (int k = 0; k < 4; ++k) r[k] = Rs[(size_t(i) * 4 + k) * C + u];
+    double acc[4];
+    for (int k = 0; k < 4; ++k) acc[k] = r[k] * in[u];
+    block_sum<C, 4>(acc, shared);
+    if (u == 0)
+        for (int k = 0; k < 4; ++k) {
+            double value = c_skip[size_t(i) * 4 + k] + acc[k];
+            for (int j = 0; j < F; ++j) value += A_skip[(size_t(i) * 4 + k) * F + j] * vi[j];
+            U[size_t(i) * 4 + k] = value;
+        }
+    for (int j = 0; j < F; ++j) {
+        for (int k = 0; k < 4; ++k) acc[k] = r[k] * double(tin[j * width + u]);
+        block_sum<C, 4>(acc, shared);
+        if (u == 0)
+            for (int k = 0; k < 4; ++k)
+                A[(size_t(i) * 4 + k) * F + j] = A_skip[(size_t(i) * 4 + k) * F + j] + acc[k];
+    }
+}
+
 // Affine family: U = c + A v.
 __global__ void affine_update(int N, int F, const double* v, const double* A, const double* c, double* U)
 {
@@ -360,7 +438,18 @@ struct ElectronMLP {
     double scale[max_mlp_layers] = {};
     const double* weights[max_mlp_layers] = {};
     const double* bias[max_mlp_layers] = {};
+    const double* weights_t[max_mlp_layers] = {};  // transposed copies [out][in] (coalesced reverse, stage 13)
 };
+
+// out[b][c][r] = in[b][r][c] for count matrices of rows x cols.
+__global__ void transpose_matrices(int count, int rows, int cols, const double* in, double* out)
+{
+    const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t size = size_t(rows) * cols;
+    if (k >= size * count) return;
+    const size_t b = k / size, r = (k % size) / cols, c = k % cols;
+    out[b * size + c * rows + r] = in[k];
+}
 
 // Block-wide MLP on shared buffers (in, out: Width doubles each); returns the buffer holding the result.
 // pre[layer][o] (optional, [layers][Width]) keeps the pre-activations for the reverse.
@@ -477,11 +566,13 @@ __global__ void electron_smoothdev(int N, const int* types, const float* H2, con
 // Block-wide MLP forward keeping the pre-activations pre[layer][o], then the reverse from a scalar seed 1 on the
 // (single) output: returns the input adjoint in `adjoint` (width in[0]). Buffers: in/out Width doubles each.
 template <int Width>
-__device__ void electron_mlp_reverse(const ElectronMLP& mlp, double* in, double* out, double* pre, double* adjoint)
+__device__ void electron_mlp_reverse(const ElectronMLP& mlp, double* in, double* out, double* pre, double* adjoint,
+                                     double* value = nullptr)
 {
     // forward (pre-activations), the input stays in pre-layer buffer 'in' only for layer 0: keep inputs per layer
-    // implicitly through pre (activations recomputed from pre).
-    electron_mlp<Width>(mlp, in, out, pre);
+    // implicitly through pre (activations recomputed from pre). value (optional): the MLP output (the energy).
+    const double* result = electron_mlp<Width>(mlp, in, out, pre);
+    if (value and threadIdx.x == 0) *value = result[0];  // read before the seed below overwrites it (same thread)
     // reverse: g = d e / d(output of layer) starting with 1 at the single output.
     double* g = out;
     double* h = in;
@@ -497,10 +588,10 @@ __device__ void electron_mlp_reverse(const ElectronMLP& mlp, double* in, double*
                 g[o] *= mlp.scale[layer] * sig * (1.0 + z * (1.0 - sig));
             }
         __syncthreads();
-        const double* W = mlp.weights[layer];
+        const double* WT = mlp.weights_t[layer];  // [out][in]: consecutive threads read consecutive k
         for (int k = threadIdx.x; k < n_in; k += blockDim.x) {
             double acc = 0;
-            for (int o = 0; o < n_out; ++o) acc += W[size_t(k) * n_out + o] * g[o];
+            for (int o = 0; o < n_out; ++o) acc += WT[size_t(o) * n_in + k] * g[o];
             h[k] = acc;
         }
         __syncthreads();
@@ -543,8 +634,9 @@ constexpr size_t electron_smoothdev_reverse_shared =
 template <int C>
 __device__ __forceinline__ void electron_mlpfield_reverse_body(int N, int F, const float* H2, const double* rho, const double* rho0,
                                           const double* v, const double* q, const double* qb, const double* Vw,
-                                          const double* vb, const double* Dq, const double* Dv, ElectronMLP mlp,
-                                          double* rho_adj, double* v_adj, double* H2_adj, double* qup, double* vup, double* h2, double* qbar, double* vbar, double* buf_a, double* buf_b, double* inv_adj, double* pre)
+                                          const double* vb, const double* Dq, const double* Dv, const double* DqT,
+                                          const double* DvT, ElectronMLP mlp,
+                                          double* rho_adj, double* v_adj, double* H2_adj, double* energy, double* qup, double* vup, double* h2, double* qbar, double* vbar, double* buf_a, double* buf_b, double* inv_adj, double* pre)
 {
     const int i = blockIdx.x, u = threadIdx.x;
     for (int lm = 0; lm < 4; ++lm) {
@@ -568,21 +660,21 @@ __device__ __forceinline__ void electron_mlpfield_reverse_body(int N, int F, con
     }
     buf_a[u] = inv;
     __syncthreads();
-    electron_mlp_reverse<electron_width<C>>(mlp, buf_a, buf_b, pre, inv_adj);
+    electron_mlp_reverse<electron_width<C>>(mlp, buf_a, buf_b, pre, inv_adj, energy ? energy + i : nullptr);
     const double ia = inv_adj[u];
     for (int lm = 0; lm < 4; ++lm) {
         H2_adj[size_t(i) * 4 * C + lm * C + u] = ia * sum[lm];
         qbar[lm * C + u] = ia * h2[lm * C + u];  // adjoint of (q_up D_l)[lm][u] and of (v_up D_l)[lm][u]
     }
     __syncthreads();
-    // q_up_adj[lm][w] = sum_u qbar[lm][u] Dq_l[w][u]; v_up_adj likewise with Dv.
+    // q_up_adj[lm][w] = sum_u qbar[lm][u] Dq_l[w][u]; v_up_adj likewise with Dv. DqT[l][k][u] = Dq[l][u][k] (coalesced).
     for (int lm = 0; lm < 4; ++lm) {
-        const double* dq = Dq + size_t(lm > 0) * C * C;
-        const double* dv = Dv + size_t(lm > 0) * C * C;
+        const double* dq = DqT + size_t(lm > 0) * C * C;
+        const double* dv = DvT + size_t(lm > 0) * C * C;
         double aq = 0, av = 0;
         for (int k = 0; k < C; ++k) {
-            aq += qbar[lm * C + k] * dq[size_t(u) * C + k];
-            av += qbar[lm * C + k] * dv[size_t(u) * C + k];
+            aq += qbar[lm * C + k] * dq[size_t(k) * C + u];
+            av += qbar[lm * C + k] * dv[size_t(k) * C + u];
         }
         vbar[lm * C + u] = av;
         qup[lm * C + u] = aq * q[(lm > 0) * C + u];  // reuse: per-channel terms of d e/d s_lm
@@ -605,14 +697,15 @@ __device__ __forceinline__ void electron_mlpfield_reverse_body(int N, int F, con
 template <int C>
 __global__ void electron_mlpfield_reverse(int N, int F, const float* H2, const double* rho, const double* rho0,
                                           const double* v, const double* q, const double* qb, const double* Vw,
-                                          const double* vb, const double* Dq, const double* Dv, ElectronMLP mlp,
-                                          double* rho_adj, double* v_adj, double* H2_adj)
+                                          const double* vb, const double* Dq, const double* Dv, const double* DqT,
+                                          const double* DvT, ElectronMLP mlp, double* rho_adj, double* v_adj,
+                                          double* H2_adj, double* energy = nullptr)
 {
     if constexpr (electron_mlpfield_reverse_bytes<C> <= static_shared_limit) {
         __shared__ double qup[4 * C], vup[4 * C], h2[4 * C], buf_a[electron_width<C>], buf_b[electron_width<C>];
         __shared__ double pre[max_mlp_layers * electron_width<C>], inv_adj[electron_width<C>];
         __shared__ double qbar[4 * C], vbar[4 * C];
-        electron_mlpfield_reverse_body<C>(N, F, H2, rho, rho0, v, q, qb, Vw, vb, Dq, Dv, mlp, rho_adj, v_adj, H2_adj, qup, vup, h2, qbar, vbar, buf_a, buf_b, inv_adj, pre);
+        electron_mlpfield_reverse_body<C>(N, F, H2, rho, rho0, v, q, qb, Vw, vb, Dq, Dv, DqT, DvT, mlp, rho_adj, v_adj, H2_adj, energy, qup, vup, h2, qbar, vbar, buf_a, buf_b, inv_adj, pre);
     } else {
         extern __shared__ double buffers[];
         double* qup = buffers;
@@ -624,7 +717,7 @@ __global__ void electron_mlpfield_reverse(int N, int F, const float* H2, const d
         double* buf_b = buf_a + electron_width<C>;
         double* inv_adj = buf_b + electron_width<C>;
         double* pre = inv_adj + electron_width<C>;
-        electron_mlpfield_reverse_body<C>(N, F, H2, rho, rho0, v, q, qb, Vw, vb, Dq, Dv, mlp, rho_adj, v_adj, H2_adj, qup, vup, h2, qbar, vbar, buf_a, buf_b, inv_adj, pre);
+        electron_mlpfield_reverse_body<C>(N, F, H2, rho, rho0, v, q, qb, Vw, vb, Dq, Dv, DqT, DvT, mlp, rho_adj, v_adj, H2_adj, energy, qup, vup, h2, qbar, vbar, buf_a, buf_b, inv_adj, pre);
     }
 }
 
@@ -975,6 +1068,13 @@ __global__ void add_per_node(int N, int C, const double* per_node, double* hidde
 }
 
 // out[k] = float(a[k]) (+ out[k] when accumulate).
+// out = a + beta out (float32 product back into the float64 buffer)
+__global__ void accumulate_float(size_t n, const float* a, double beta, double* out)
+{
+    const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k < n) out[k] = beta == 0.0 ? double(a[k]) : double(a[k]) + beta * out[k];
+}
+
 __global__ void to_float(size_t n, const double* a, float* out, bool accumulate)
 {
     const size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x;

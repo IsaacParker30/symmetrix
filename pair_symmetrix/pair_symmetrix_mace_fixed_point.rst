@@ -41,6 +41,12 @@ Syntax
 * ``krylov_precision float64 | float32`` (default float32): precision of the field-feature mesh inside the GMRES
   products. float32 keeps the float64 Newton residuals and refines the adjoint in float64, so results stay at the
   tolerance (stage 10: forces within 1e-6 eV/A of float64) and large systems run ~10 % faster.
+* ``update_jacobian_precision float64 | float32`` (default float32): precision of the update-block Jacobian of
+  non-linear update models (the tangent streams of the update MLP; the update and the Newton residual stay float64).
+  Stage 13: the graphene models ~10-20 % faster per call, forces within run-to-run noise.
+* ``force_gemm_precision float64 | float32`` (default float32): precision of the per-node linear maps of the force
+  pass (update-block and layer-mixer reverse, which feed the float32 backbone reverse). Stage 13: gen-04 Cu 3339
+  ~1.4 ms per call faster, forces within run-to-run noise.
 * ``head_precision float64 | network`` (default network): precision of the per-atom linear maps of the update block.
 * ``mesh_spacing h`` (Angstrom, default 0.8) and ``mesh_order P`` (4 to 10, default 7): the B-spline meshes of the
   electrostatic features and the Coulomb energy. Highly charged systems may need a finer mesh.

@@ -44,7 +44,7 @@ int atomic_number(const char *symbol)
 const char *const keywords[] = {"float32-mixed", "solver", "ensemble", "total_charge", "fermi_level",
                                 "fermi_level_start", "tol", "adjoint_tol", "gmres_restart", "max_iterations",
                                 "max_newton", "damped_start_steps", "damped_start_mixing", "mixing",
-                                "num_scf_steps", "scf_tolerance", "initial_density", "warm_start", "warm_extrapolation", "head_precision", "krylov_precision",
+                                "num_scf_steps", "scf_tolerance", "initial_density", "warm_start", "warm_extrapolation", "head_precision", "krylov_precision", "update_jacobian_precision", "force_gemm_precision",
                                 "mesh_spacing", "mesh_order", "field", "fixed_charge_elements",
                                 "fixed_charge_property", "density_output", "on_failure"};
 
@@ -130,6 +130,8 @@ void PairSymmetrixMACEFixedPoint::settings(int narg, char **arg)
   mesh_order = 0;
   head_precision.clear();
   krylov_precision = "float32";
+  update_jacobian_precision = "float32";
+  force_gemm_precision = "float32";
   warm_start = true;
   warm_extrapolation = 2;
   on_failure_error = true;
@@ -232,6 +234,16 @@ void PairSymmetrixMACEFixedPoint::settings(int narg, char **arg)
       krylov_precision = arg[++i];
       if (krylov_precision != "float64" && krylov_precision != "float32")
         error->all(FLERR, "symmetrix/mace/fixedpoint krylov_precision must be float64 or float32");
+    } else if (strcmp(arg[i], "update_jacobian_precision") == 0) {
+      need(1, "float64 or float32");
+      update_jacobian_precision = arg[++i];
+      if (update_jacobian_precision != "float64" && update_jacobian_precision != "float32")
+        error->all(FLERR, "symmetrix/mace/fixedpoint update_jacobian_precision must be float64 or float32");
+    } else if (strcmp(arg[i], "force_gemm_precision") == 0) {
+      need(1, "float64 or float32");
+      force_gemm_precision = arg[++i];
+      if (force_gemm_precision != "float64" && force_gemm_precision != "float32")
+        error->all(FLERR, "symmetrix/mace/fixedpoint force_gemm_precision must be float64 or float32");
     } else if (strcmp(arg[i], "mesh_spacing") == 0) {
       mesh_spacing = positive("mesh_spacing");
     } else if (strcmp(arg[i], "mesh_order") == 0) {
@@ -313,6 +325,8 @@ void PairSymmetrixMACEFixedPoint::configure()
       m.mesh_order = mesh_order > 0 ? mesh_order : default_mesh_order;
       m.head_precision = head_precision.empty() ? default_head_precision : head_precision;
       m.krylov_precision = krylov_precision;
+      m.update_jacobian_precision = update_jacobian_precision;
+      m.force_gemm_precision = force_gemm_precision;
       m.warm_start = warm_start;
       m.warm_start_adjoint = warm_start;
       m.warm_extrapolation_order = warm_extrapolation;

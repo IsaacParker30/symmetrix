@@ -68,6 +68,8 @@ class PairSymmetrixMACEFixedPoint : public Pair {
   int mesh_order = 0;                       // 0: the evaluator's default
   std::string head_precision;               // "" = the evaluator's default
   std::string krylov_precision = "float32"; // mesh precision inside the GMRES products
+  std::string update_jacobian_precision = "float32"; // update-block Jacobian (non-linear update models)
+  std::string force_gemm_precision = "float32"; // per-node linear maps of the force pass
   bool warm_start = true;
   int warm_extrapolation = 2;               // < 0 previous step; k >= 0 Kolafa ASPC order k
   bool on_failure_error = true;

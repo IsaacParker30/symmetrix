@@ -50,6 +50,11 @@ atoms.info["external_field"] = (0.0, 0.0, 0.0)          # V/A, default zero
 - `krylov_precision` (`"float32"`): precision of the field-feature mesh inside the GMRES products. Newton
   residuals stay float64 and the adjoint is refined against a float64 residual, so results stay at the tolerance.
   `"float64"` gives the all-float64 solver.
+- `update_jacobian_precision` (`"float32"`): the tangent streams of the update MLP that build the update-block
+  Jacobian (non-linear update models); the update itself and the Newton residual stay float64.
+- `force_gemm_precision` (`"float32"`): the per-node linear maps of the force pass (update-block and layer-mixer
+  reverse, which feed the float32 backbone reverse). The adjoint solve stays float64. `"float64"` for either option
+  restores the all-float64 path.
 - `mesh_spacing` (0.8 A) and `mesh_order` (7); `head_precision` (`"network"` or `"float64"`).
 - Properties: energy, forces, charges, dipole, `fermi_level`, `density_coefficients` (q, p_y, p_z, p_x),
   `local_density` (rho0), `iterations` ([forward, adjoint] GMRES), `newton_steps`, `scf_steps`, `converged`,
@@ -70,7 +75,7 @@ thermo_style custom step temp pe etotal c_fp[1] c_fp[2] c_fp[3] c_fp[4] c_fp[5] 
 
 Run with `lmp -k on g 1 -sf kk -pk kokkos newton on neigh half -in in.md` (one MPI process, one GPU). The keywords
 match the ASE options (`solver`, `ensemble`, `total_charge`, `fermi_level`, `tol`, `warm_extrapolation`,
-`krylov_precision`, `mesh_spacing`, `mesh_order`, `field`, `fixed_charge_elements` / `fixed_charge_property`,
+`krylov_precision`, `update_jacobian_precision`, `force_gemm_precision`, `mesh_spacing`, `mesh_order`, `field`, `fixed_charge_elements` / `fixed_charge_property`,
 `density_output`, `on_failure`, the unrolled-loop settings); see `pair_symmetrix/pair_symmetrix_mace_fixed_point.rst`.
 `c_fp[1..3]` total dipole (e A), `c_fp[4]` Fermi level (V), `c_fp[5]` forward GMRES iterations, `c_fp[6]` adjoint
 GMRES iterations, `c_fp[7]` Newton steps (unrolled: loop steps). With `density_output yes` the per-atom density
@@ -97,6 +102,11 @@ LAMMPS NVE MD, `cuda/kk`, 300 K, 0.5 fs, ms/step (million steps per day):
 The float32 Krylov mesh (now the default) saves 5–12 % against float64. Per step the
 Newton-GMRES solve takes 15–50 operator products; the graphene (non-linear update) models need 3–4 Newton steps.
 `tol 1e-6` is about 10 % faster again, with forces within 3e-5 eV/A of the reference.
+
+The MD table predates the stage 13 kernel changes (float32 update-block Jacobian and force-pass maps, coalesced and
+fused electron readout reverse). Per energy + force call (Python, cold start, median of 15) they bring Cu(111) /
+water 3339 from 20.4 to 16.1 ms and graphene / water 2134 from 16.4 to 12.9 ms, with forces within the run-to-run
+noise (<= 1e-6 eV/A); the MD table is to be re-measured.
 
 ## 5. Limits
 

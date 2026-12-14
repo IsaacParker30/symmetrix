@@ -94,6 +94,10 @@ struct MACEFixedPointCuda::DeviceData : CudaBackbone {
     size_t warm_unknowns = 0;
     bool warm_valid = false;
     bool at_solution = false;     // v, U, A in fp_v, fp_U, fp_A_lin belong to the solution fp_y
+    // Stage 13: inside compute_energy_forces the energy pass runs the electron readout reverse (it recomputes the
+    // forward anyway) and keeps its adjoints in fp_f_rho_le / fp_f_v_le / fp_f_H2_le for the force pass that follows.
+    bool fuse_electron_reverse = false;
+    bool electron_adjoint_ready = false;
     size_t lambda_unknowns = 0;   // size of the kept adjoint (warm start of the adjoint GMRES)
     bool backbone_geometry = false;  // the local part came from compute_local (graph present)
     // Unrolled mode (stage 9): the per-step scalars of the last unrolled solve (the per-atom states are the device
@@ -169,6 +173,12 @@ MACEFixedPointCuda::MACEFixedPointCuda(const std::string& filename, const std::s
             mlp.activation[k] = model.mlp_activation[k];
             mlp.scale[k] = model.mlp_scale[k];
             mlp.weights[k] = device->parameter<double>("fp.mlp." + std::to_string(k));
+            // float32 copy for the tangent streams of nonlinear_update_mixed
+            const size_t count = size_t(mlp.in[k]) * mlp.out[k];
+            float* w32 = device->buffer<float>("fp_mlp32_" + std::to_string(k), count);
+            fp_cuda::to_float<<<(count + 255) / 256, 256, 0, device->stream>>>(count, mlp.weights[k], w32, false);
+            check(cudaGetLastError(), "convert update MLP weights");
+            mlp.weights32[k] = w32;
             mlp.max_width = std::max({mlp.max_width, mlp.in[k], mlp.out[k]});
         }
         auto& el = device->electron_mlp;
@@ -180,7 +190,19 @@ MACEFixedPointCuda::MACEFixedPointCuda(const std::string& filename, const std::s
             el.scale[k] = model.el_mlp_scale[k];
             el.weights[k] = device->parameter<double>("fp.el.mlp." + std::to_string(k));
             el.bias[k] = device->parameter<double>("fp.el.mlp_bias." + std::to_string(k));
+            // transposed copy for the coalesced reverse
+            double* wt = device->buffer<double>("fp_el_mlp_t_" + std::to_string(k), size_t(el.in[k]) * el.out[k]);
+            fp_cuda::transpose_matrices<<<(el.in[k] * el.out[k] + 255) / 256, 256, 0, device->stream>>>(
+                1, el.in[k], el.out[k], el.weights[k], wt);
+            el.weights_t[k] = wt;
         }
+        if (model.include_electron and model.electron_type == "OneBodyMLPFieldReadout") {
+            const int C = num_channels;
+            for (const std::string name : {"dot_q", "dot_v"})
+                fp_cuda::transpose_matrices<<<(2 * C * C + 255) / 256, 256, 0, device->stream>>>(
+                    2, C, C, device->parameter<double>("fp.el." + name), device->buffer<double>("fp_el_" + name + "_t", 2 * size_t(C) * C));
+        }
+        check(cudaGetLastError(), "transpose electron readout weights");
         // Model constants of the solver.
         auto upload = [&](const std::string& name, const std::vector<double>& values) {
             auto pointer = device->buffer<double>(name, values.size());
@@ -544,16 +566,20 @@ void MACEFixedPointCuda::update_block_device(const double* v, double* U, double*
     }
     auto A_out = A ? A : d.buffer<double>("fp_A_scratch", nn * 4 * F);
     const int width = d.mlp.layers > 0 ? d.mlp.max_width : C;
-    const size_t shared = 2 * size_t(1 + F) * width * sizeof(double);
+    if (update_jacobian_precision != "float32" and update_jacobian_precision != "float64")
+        throw std::invalid_argument("MACEFixedPointCuda: update_jacobian_precision must be float32 or float64");
+    const bool mixed = update_jacobian_precision == "float32";
+    const size_t shared = mixed ? 2 * size_t(width) * sizeof(double) + 2 * size_t(F) * width * sizeof(float)
+                                : 2 * size_t(1 + F) * width * sizeof(double);
     auto launch = [&](auto width_constant, auto type) {
         constexpr int W = decltype(width_constant)::value;
         using T = typename decltype(type)::type;
-        auto kernel = fp_cuda::nonlinear_update<W, T>;
+        auto kernel = mixed ? fp_cuda::nonlinear_update_mixed<W, T> : fp_cuda::nonlinear_update<W, T>;
         int limit = 0;
         check(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device_id), "query shared memory");
         if (shared > size_t(limit))
             throw std::invalid_argument("MACEFixedPointCuda: the update MLP needs " + std::to_string(shared)
-                                        + " bytes of shared memory per atom block (2 (1 + F) width doubles); the device "
+                                        + " bytes of shared memory per atom block; the device "
                                         "allows " + std::to_string(limit));
         if (shared > 48 * 1024)
             check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(shared)),
@@ -1349,13 +1375,22 @@ void MACEFixedPointCuda::energy_device(const double* y)
     auto scalars = d.buffer<double>("fp_energy_scalars", 2);
     check(cudaMemsetAsync(scalars, 0, 2 * sizeof(double), stream), "clear energy scalars");
     // Local electron energy.
+    d.electron_adjoint_ready = false;
     if (model.include_electron and N) {
         auto e = d.buffer<double>("fp_electron_energies", nn);
         const double* v = d.working<double>("fp_v");
         const double* rho0 = d.working<double>("fp_rho0");
         with_channels(C, [&](auto width) {
             constexpr int W = decltype(width)::value;
-            if (model.electron_type == "OneBodyMLPFieldReadout")
+            if (model.electron_type == "OneBodyMLPFieldReadout" and d.fuse_electron_reverse) {
+                fp_cuda::electron_mlpfield_reverse<W><<<N, W, fp_cuda::shared_bytes(fp_cuda::electron_mlpfield_reverse<W>, fp_cuda::electron_mlpfield_reverse_shared<W>), stream>>>(N, F, d.working<float>("H2"), y, rho0, v,
+                    d.parameter<double>("fp.el.q"), d.parameter<double>("fp.el.q_bias"), d.parameter<double>("fp.el.v"),
+                    d.parameter<double>("fp.el.v_bias"), d.parameter<double>("fp.el.dot_q"),
+                    d.parameter<double>("fp.el.dot_v"), d.working<double>("fp_el_dot_q_t"),
+                    d.working<double>("fp_el_dot_v_t"), d.electron_mlp, d.buffer<double>("fp_f_rho_le", nn * 4),
+                    d.buffer<double>("fp_f_v_le", nn * F), d.buffer<double>("fp_f_H2_le", nn * 4 * C), e);
+                d.electron_adjoint_ready = true;
+            } else if (model.electron_type == "OneBodyMLPFieldReadout")
                 fp_cuda::electron_mlpfield<W><<<N, W, 0, stream>>>(N, F, d.working<float>("H2"), y, rho0, v,
                     d.parameter<double>("fp.el.q"), d.parameter<double>("fp.el.q_bias"), d.parameter<double>("fp.el.v"),
                     d.parameter<double>("fp.el.v_bias"), d.parameter<double>("fp.el.dot_q"),
@@ -1565,6 +1600,19 @@ void MACEFixedPointCuda::gemm64(const std::string& weight, int rows, const doubl
     const int C = num_channels;
     const double one = 1.0;
     check(cublasSetStream(d.blas, d.stream), "set cuBLAS stream");
+    if (gemm32_active) {  // float32 product (stage 13): in -> float, SGEMM with the float32 weight copy, back to double
+        const size_t count = size_t(rows) * C;
+        const std::string name32 = weight.substr(0, weight.rfind(".w64.")) + ".w32." + weight.substr(weight.size() - 1);
+        auto in32 = d.buffer<float>("fp_gemm32_in", count), out32 = d.buffer<float>("fp_gemm32_out", count);
+        const int grid = fp_solver::grid_of(count);
+        fp_cuda::to_float<<<grid, 256, 0, d.stream>>>(count, in, in32, false);
+        const float onef = 1.f, zerof = 0.f;
+        check(cublasSgemm(d.blas, transpose ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, C, rows, C, &onef,
+                          d.parameter<float>(name32), C, in32, C, &zerof, out32, C), "FP32 fixed-point reverse map");
+        fp_cuda::accumulate_float<<<grid, 256, 0, d.stream>>>(count, out32, beta, out);
+        check(cudaGetLastError(), "float32 reverse map");
+        return;
+    }
     check(cublasDgemm(d.blas, transpose ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, C, rows, C, &one,
                       d.parameter<double>(weight), C, in, C, &beta, out, C), "FP64 fixed-point reverse map");
 }
@@ -1687,7 +1735,10 @@ void MACEFixedPointCuda::compute_forces()
             auto r = d.buffer<double>("fp_r", n);
             residual_device(y, r);
             d.at_solution = true;
+            d.electron_adjoint_ready = false;  // fp_v recomputed: run the electron reverse here as before
         }
+        const bool electron_fused = d.electron_adjoint_ready;  // false if a test entry moved the linearisation
+        d.electron_adjoint_ready = false;
         force_result = FixedPointForceResult{};
         has_forces = false;
         const double* rho = y;
@@ -1707,19 +1758,22 @@ void MACEFixedPointCuda::compute_forces()
         auto v_le = d.buffer<double>("fp_f_v_le", nn * F);
         auto H2_le = d.buffer<double>("fp_f_H2_le", hidden);
         auto zero_norms = d.buffer<int>("fp_f_zero_norms", 1);
-        clear(rho_le, nn * 4 * sizeof(double));
         clear(rho0_le, nn * 4 * sizeof(double));
-        clear(v_le, nn * F * sizeof(double));
-        clear(H2_le, hidden * sizeof(double));
         clear(zero_norms, sizeof(int));
+        if (not electron_fused) {
+            clear(rho_le, nn * 4 * sizeof(double));
+            clear(v_le, nn * F * sizeof(double));
+            clear(H2_le, hidden * sizeof(double));
+        }
         if (model.include_electron and N) {
-            with_channels(C, [&](auto width) {
+            if (not electron_fused) with_channels(C, [&](auto width) {
                 constexpr int W = decltype(width)::value;
                 if (model.electron_type == "OneBodyMLPFieldReadout")
                     fp_cuda::electron_mlpfield_reverse<W><<<N, W, fp_cuda::shared_bytes(fp_cuda::electron_mlpfield_reverse<W>, fp_cuda::electron_mlpfield_reverse_shared<W>), stream>>>(N, F, d.working<float>("H2"), rho, rho0,
                         d.working<double>("fp_v"), d.parameter<double>("fp.el.q"), d.parameter<double>("fp.el.q_bias"),
                         d.parameter<double>("fp.el.v"), d.parameter<double>("fp.el.v_bias"),
-                        d.parameter<double>("fp.el.dot_q"), d.parameter<double>("fp.el.dot_v"), d.electron_mlp, rho_le,
+                        d.parameter<double>("fp.el.dot_q"), d.parameter<double>("fp.el.dot_v"),
+                        d.working<double>("fp_el_dot_q_t"), d.working<double>("fp_el_dot_v_t"), d.electron_mlp, rho_le,
                         v_le, H2_le);
                 else
                     fp_cuda::electron_smoothdev_reverse<W><<<N, W, fp_cuda::shared_bytes(fp_cuda::electron_smoothdev_reverse<W>, fp_cuda::electron_smoothdev_reverse_shared<W>), stream>>>(N, d.working<int>("node_types"),
@@ -1834,6 +1888,13 @@ void MACEFixedPointCuda::compute_forces()
             const bool fix_formal = model.fix_monopoles and model.fixed_monopole_formal;
             fp_cuda::seeds<<<grid4, 256, 0, stream>>>(N, lambda, rho0_le, d.working<double>("fp_D"),
                                                       d.working<int>("fp_mask"), fix_formal, rho0bar, ubar);
+            if (force_gemm_precision != "float32" and force_gemm_precision != "float64")
+                throw std::invalid_argument("MACEFixedPointCuda: force_gemm_precision must be float32 or float64");
+            gemm32_active = force_gemm_precision == "float32" and precision != "float64";  // .w32 copies are float
+            struct Reset {
+                bool& flag;
+                ~Reset() { flag = false; }
+            } reset{gemm32_active};
             update_block_reverse_x(ubar, xbar);
             linear_t64("fp.mixer_0", xbar, H1bar, 0.0);
             linear_t64("fp.mixer_1", xbar, H2bar, 0.0);
@@ -2026,19 +2087,24 @@ void MACEFixedPointCuda::compute_forces_unrolled()
     auto v_le = d.buffer<double>("fp_f_v_le", nn * F);
     auto H2_le = d.buffer<double>("fp_f_H2_le", hidden);
     auto zero_norms = d.buffer<int>("fp_f_zero_norms", 1);
-    clear(rho_le, nn * 4 * sizeof(double));
+    const bool electron_fused = d.electron_adjoint_ready;  // the energy pass ran the electron reverse at (y, fp_v)
+    d.electron_adjoint_ready = false;
     clear(rho0_le, nn * 4 * sizeof(double));
-    clear(v_le, nn * F * sizeof(double));
-    clear(H2_le, hidden * sizeof(double));
     clear(zero_norms, sizeof(int));
+    if (not electron_fused) {
+        clear(rho_le, nn * 4 * sizeof(double));
+        clear(v_le, nn * F * sizeof(double));
+        clear(H2_le, hidden * sizeof(double));
+    }
     if (model.include_electron and N) {
-        with_channels(C, [&](auto width) {
+        if (not electron_fused) with_channels(C, [&](auto width) {
             constexpr int W = decltype(width)::value;
             if (model.electron_type == "OneBodyMLPFieldReadout")
                 fp_cuda::electron_mlpfield_reverse<W><<<N, W, fp_cuda::shared_bytes(fp_cuda::electron_mlpfield_reverse<W>, fp_cuda::electron_mlpfield_reverse_shared<W>), stream>>>(N, F, d.working<float>("H2"), y, rho0,
                     d.working<double>("fp_v"), d.parameter<double>("fp.el.q"), d.parameter<double>("fp.el.q_bias"),
                     d.parameter<double>("fp.el.v"), d.parameter<double>("fp.el.v_bias"),
-                    d.parameter<double>("fp.el.dot_q"), d.parameter<double>("fp.el.dot_v"), d.electron_mlp, rho_le,
+                    d.parameter<double>("fp.el.dot_q"), d.parameter<double>("fp.el.dot_v"),
+                    d.working<double>("fp_el_dot_q_t"), d.working<double>("fp_el_dot_v_t"), d.electron_mlp, rho_le,
                     v_le, H2_le);
             else
                 fp_cuda::electron_smoothdev_reverse<W><<<N, W, fp_cuda::shared_bytes(fp_cuda::electron_smoothdev_reverse<W>, fp_cuda::electron_smoothdev_reverse_shared<W>), stream>>>(N, d.working<int>("node_types"),
@@ -2228,7 +2294,15 @@ double MACEFixedPointCuda::compute_energy_forces(std::span<const int> types, std
                                                  const std::array<bool, 3>& pbc,
                                                  const std::array<double, 3>& external_field)
 {
-    compute_energy(types, senders, receivers, vectors, positions, cell, pbc, external_field);
+    {
+        auto& d = *device;
+        d.fuse_electron_reverse = true;  // the forward electron energy comes from the reverse kernel (stage 13)
+        struct Reset {
+            bool& flag;
+            ~Reset() { flag = false; }
+        } reset{d.fuse_electron_reverse};
+        compute_energy(types, senders, receivers, vectors, positions, cell, pbc, external_field);
+    }
     compute_forces();
     return result.energy;
 }

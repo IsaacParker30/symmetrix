@@ -299,6 +299,10 @@ void bind_mace_fixed_point(py::module_& m)
         .def_readwrite("krylov_precision", &MACEFixedPointCuda::krylov_precision,
                        "Mesh precision inside the GMRES products: float64 or float32 (float64 residuals and refinement).")
         .def_readwrite("krylov_single_floor", &MACEFixedPointCuda::krylov_single_floor)
+        .def_readwrite("update_jacobian_precision", &MACEFixedPointCuda::update_jacobian_precision,
+                       "Update-block Jacobian (non-linear family): float32 tangent streams (default) or float64.")
+        .def_readwrite("force_gemm_precision", &MACEFixedPointCuda::force_gemm_precision,
+                       "Per-node linear maps of the force pass (update-block and mixer reverse): float32 (default) or float64.")
         .def_readwrite("max_adjoint_refinements", &MACEFixedPointCuda::max_adjoint_refinements)
         .def_readwrite("gmres_restart", &MACEFixedPointCuda::gmres_restart)
         .def_readwrite("max_iterations", &MACEFixedPointCuda::max_iterations)

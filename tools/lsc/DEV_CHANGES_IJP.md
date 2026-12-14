@@ -144,6 +144,13 @@ William J Baldwin) live in their own files: `mace_fixed_point_cuda*.{hpp,cpp,cuh
   after differ only by the run-to-run noise of one build (float atomic accumulation order); time per call unchanged
   (C128 3339 atoms 30.2 ms, C64 2134 atoms 21.4 ms, RTX 5090); random-weight 32/96/256-channel FixedPoint models
   agree with mace-tools (exact fixed point and the native damped loop).
+- Speed (stage 13, `mace_fixed_point_cuda*`): `nonlinear_update_mixed` (float32 tangent streams with float32 weight
+  copies; option `update_jacobian_precision`); transposed float64 copies of the electron readout weights for coalesced
+  reverse loops (`transpose_matrices`, `ElectronMLP::weights_t`); inside `compute_energy_forces` the energy pass runs
+  the electron readout reverse (energy as an extra output) and the force pass reuses its adjoints; the force-pass
+  per-node maps run as float32 SGEMM (option `force_gemm_precision`). Both options default to float32, are in the
+  binding, the ASE calculator and the LAMMPS pair style, and `"float64"` restores the previous path. Checked: stage 7
+  reproduce set (all models, forces vs exact unchanged within noise), random 96/256-channel models vs mace-tools.
 
 Checks: LSC and VQ JSON exports md5-identical before and after the exporter changes; on the GPU, LSC and VQ results before and after differ only by the
 process-to-process run-to-run noise of the float atomic accumulations (forces <= 3.3e-7 eV/A, energies <= 5e-10 eV;

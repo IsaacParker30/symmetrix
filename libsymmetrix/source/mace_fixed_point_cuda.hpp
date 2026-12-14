@@ -183,6 +183,14 @@ public:
     // the float64 tolerance). With float32 each GMRES solve stops at no less than krylov_single_floor times its
     // right-hand side; Newton steps / adjoint refinement passes then finish the solve.
     std::string krylov_precision = "float32";  // stage 10 default (user 2026-12-13)
+    // Precision of the update-block Jacobian A (non-linear family; stage 13): "float32" runs the F tangent streams of
+    // the update MLP in float32 (U and the Newton residual stay float64), "float64" all streams in float64.
+    std::string update_jacobian_precision = "float32";
+    // Precision of the per-node linear maps of the force pass (stage 13): the update-block reverse and the layer-mixer
+    // reverse that carry the adjoint into the (float32) backbone reverse. "float32" (float32 weight copies, cuBLAS
+    // SGEMM; float64 model precision always uses float64) or "float64". The adjoint solve itself and the
+    // unrolled-mode reverse always stay float64.
+    std::string force_gemm_precision = "float32";
     double krylov_single_floor = 1e-6;
     int max_adjoint_refinements = 10;
     bool debug_zero_lambda = false;    // test only: lambda = 0 (forces at fixed rho*, mu*)
@@ -254,5 +262,6 @@ private:
     void update_block_reverse_x(const double* ubar, double* xbar, const double* v = nullptr);  // v: fp_v
     void update_block_jvp_reverse(const double* ubar, const double* v, double* xbar_acc, double* t_acc);
     void gemm64(const std::string& weight, int rows, const double* in, double* out, double beta, bool transpose);
+    bool gemm32_active = false;  // set around the force-pass maps when force_gemm_precision is float32
     void linear_t64(const std::string& name, const double* in, double* out, double beta);
 };

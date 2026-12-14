@@ -13,7 +13,7 @@ from ase.calculators.calculator import Calculator, PropertyNotImplementedError, 
 
 # Run-time options: the names of the C++ setters and LAMMPS keywords. None leaves the evaluator's default.
 SOLVER_OPTIONS = ("ensemble", "fermi_level_start", "tol", "gmres_restart", "max_iterations", "max_newton",
-                  "warm_start", "warm_extrapolation_order", "head_precision", "krylov_precision", "mesh_spacing", "mesh_order",
+                  "warm_start", "warm_extrapolation_order", "head_precision", "krylov_precision", "update_jacobian_precision", "force_gemm_precision", "mesh_spacing", "mesh_order",
                   "adjoint_tol")
 LOOP_OPTIONS = ("mixing", "num_scf_steps", "scf_tolerance", "initial_density")
 
@@ -62,6 +62,13 @@ class MACEFixedPoint(Calculator):
     krylov_precision: 'float64' or 'float32' (default)
         Precision of the field-feature mesh inside the GMRES products (float32: float64 residuals and adjoint
         refinement keep the tolerance; ~10 % faster on large systems).
+    update_jacobian_precision: 'float64' or 'float32' (default)
+        Precision of the update-block Jacobian of non-linear update models (float32: the tangent streams of the update
+        MLP; the update itself and the Newton residual stay float64). ~10-20 % faster on the graphene models, forces
+        within run-to-run noise (stage 13).
+    force_gemm_precision: 'float64' or 'float32' (default)
+        Precision of the per-node linear maps of the force pass (update-block and layer-mixer reverse, feeding the
+        float32 backbone reverse). Stage 13: gen-04 Cu 3339 ~1.4 ms per call faster, forces within run-to-run noise.
     head_precision: 'float64' or 'network'
         Precision of the update-block inputs (x, L x): float64, or the network's float32. None: the evaluator default (network).
     mesh_spacing, mesh_order:
@@ -86,7 +93,9 @@ class MACEFixedPoint(Calculator):
                  fermi_level=None, fermi_level_start=None, fixed_charge_mask_key="fixed_charge_mask",
                  external_field=None, tol=1e-8, gmres_restart=100, max_iterations=1000, max_newton=10,
                  adjoint_tol=None, mixing=None, num_scf_steps=None, scf_tolerance=None, initial_density=None,
-                 warm_start=True, warm_extrapolation_order=2, head_precision=None, krylov_precision="float32", mesh_spacing=None, mesh_order=None, **kwargs):
+                 warm_start=True, warm_extrapolation_order=2, head_precision=None, krylov_precision="float32",
+                 update_jacobian_precision="float32", force_gemm_precision="float32", mesh_spacing=None,
+                 mesh_order=None, **kwargs):
         super().__init__(**kwargs)
         if dtype not in ("float32", "float32-mixed"):
             raise ValueError("dtype must be 'float32' or 'float32-mixed'")
@@ -126,6 +135,8 @@ class MACEFixedPoint(Calculator):
         self.warm_extrapolation_order = warm_extrapolation_order
         self.head_precision = head_precision
         self.krylov_precision = krylov_precision
+        self.update_jacobian_precision = update_jacobian_precision
+        self.force_gemm_precision = force_gemm_precision
         self.mesh_spacing = mesh_spacing
         self.mesh_order = mesh_order
         self._last_inputs = None
@@ -262,6 +273,12 @@ class MACEFixedPoint(Calculator):
         if self.krylov_precision not in ("float64", "float32"):
             raise ValueError("krylov_precision must be 'float64' or 'float32'")
         ev.krylov_precision = self.krylov_precision
+        if self.update_jacobian_precision not in ("float64", "float32"):
+            raise ValueError("update_jacobian_precision must be 'float64' or 'float32'")
+        ev.update_jacobian_precision = self.update_jacobian_precision
+        if self.force_gemm_precision not in ("float64", "float32"):
+            raise ValueError("force_gemm_precision must be 'float64' or 'float32'")
+        ev.force_gemm_precision = self.force_gemm_precision
         if self.head_precision is not None:
             if self.head_precision not in ("float64", "network"):
                 raise ValueError("head_precision must be 'float64' or 'network'")

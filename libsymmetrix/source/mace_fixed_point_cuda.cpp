@@ -910,7 +910,9 @@ int MACEFixedPointCuda::damped_loop_device(double alpha, int steps, double loop_
         if (charge) {
             fp_cuda::renormalise<<<grid4, 256, 0, stream>>>(N, previous, chi, chi_T, total_charge - Qk, d.all_fixed, rho_r);
             if (change < loop_tol and std::fabs(Qk - total_charge) < 1e-3) break;
-            const bool diverged = std::fabs(Qk) > 10.0 or change > 5.0;
+            // Size-aware divergence test (the mace-tools rule |Q_k| > 10 e is not: on large cells the early charge error
+            // passes 10 e although it is small per atom, and the fallback cold start can reach a wrong root).
+            const bool diverged = std::fabs(Qk - total_charge) > 10.0 + 0.01 * double(N) or change > 5.0;
             if (diverged and diverged_out) *diverged_out = true;
             double dmu = 0.0;
             if (d.all_fixed) dmu = 0.0;
@@ -926,7 +928,7 @@ int MACEFixedPointCuda::damped_loop_device(double alpha, int steps, double loop_
             check(cudaMemcpyAsync(rho_r, previous, nn * 4 * sizeof(double), cudaMemcpyDeviceToDevice, stream),
                   "next loop density");
             if (change < loop_tol) break;
-            if (std::fabs(Qk) > 10.0 or change > 1.0) {
+            if (std::fabs(Qk - total_charge) > 10.0 + 0.01 * double(N) or change > 1.0) {
                 if (diverged_out) *diverged_out = true;
                 break;
             }

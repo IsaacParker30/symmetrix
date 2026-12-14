@@ -323,10 +323,11 @@ void bind_mace_fixed_point(py::module_& m)
                        "Test only: > 0 runs exactly this many mixing steps (no early stop).")
         .def("set_initial_density", [](MACEFixedPointCuda& self, py::array rho) {
             const auto values = flat(rho, "initial density");
-            if (values.size() != size_t(self.num_nodes) * 4)
-                throw std::invalid_argument("set_initial_density: expected [N, 4] for the local part's N atoms");
+            // The size is checked against the atoms at the solve (the ASE front end sets this before the local part).
+            if (values.size() % 4 != 0) throw std::invalid_argument("set_initial_density: expected [N, 4]");
             self.set_initial_density(values);
-        }, py::arg("rho"), "Unrolled: the start density [N, 4] for initial_density 'given'.")
+        }, py::arg("rho"), "Unrolled: the start density [N, 4] for initial_density 'given'. It is held constant in the backward pass, "
+           "so the forces miss its position dependence (accurate only for a tightly converged loop).")
         .def("unrolled_history", &unrolled_history_dict, "Per-step record of the last unrolled solve (dict).")
         .def_readonly("has_solution", &MACEFixedPointCuda::has_solution)
         .def_property_readonly("result", &solve_result, "Results of the last solve (dict).")

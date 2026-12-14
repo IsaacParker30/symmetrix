@@ -57,7 +57,10 @@ class MACEFixedPoint(Calculator):
         Unrolled-mode loop settings (None: the model's scf_defaults): mixing alpha (0 < alpha <= 1), the mace-tools
         num_scf_steps (the loop runs at most num_scf_steps - 1 steps; >= 2), the stop tolerance on the mean absolute
         density change, and the start density: 'local_guess' (rho0), or an [N, 4] array (q, p_y, p_z, p_x) used for
-        every call until changed. The gmres solver ignores them (and says so once).
+        every call until changed. The gmres solver ignores them (and says so once). A given start density is
+        held constant when the forces are differentiated through the loop, so the forces miss the start's
+        dependence on the positions and are only accurate if the loop is converged tightly (a warning is given
+        once); use 'local_guess' for forces, as mace-tools does by default.
     warm_start: bool
         Start the fixed point and the adjoint from the previous call's solution when the atoms (count and species),
         ensemble and mask are unchanged and the structure is close to the previous one (see
@@ -293,6 +296,11 @@ class MACEFixedPoint(Calculator):
                 raise ValueError("initial_density must be 'local_guess' or a finite [N, 4] array")
             ev.set_initial_density(np.ascontiguousarray(rho).ravel())
             ev.initial_density = "given"
+            self._warn_once("given_start", "unrolled solver with a given initial_density: the forces are "
+                                           "differentiated through the loop with the start held constant, so "
+                                           "they miss the start's dependence on the positions and are only "
+                                           "accurate if the loop is converged tightly; use 'local_guess' for "
+                                           "accurate forces")
         if not np.isfinite(self.tol) or self.tol <= 0:
             raise ValueError("tol must be finite and positive")
         ev.ensemble = ensemble

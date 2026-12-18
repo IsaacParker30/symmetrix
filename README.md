@@ -15,6 +15,10 @@ See the `symmetrix` [README](symmetrix/README.md) to build and use the Python pa
 
 See the `pair_symmetrix` [README](pair_symmetrix/README.md) for use from LAMMPS.
 
+### Electrostatic MACE models (LSC, VariationalQuadratic, FixedPoint)
+
+See the [quick start](QUICKSTART.md) to build, convert a model and run it on a GPU from ASE or LAMMPS.
+
 ### Development Setup
 
 Use `uv` to create a virtual environment and install the package with its test dependencies:

@@ -16,7 +16,7 @@ prototype `fixed_point_gmres.py`). A second solver replays the mace-tools damped
 
 ```bash
 symmetrix_extract_mace -m fit.model -s H C O Na Cl -o model.json
-# optional: unrolled-loop defaults recorded in the JSON (else the mace-tools defaults 200 0.1 1e-7 true)
+# optional: unrolled-loop settings recorded in the JSON (else the exporter's 200 0.1 1e-7 true, the mace-tools training loop)
 symmetrix_extract_mace -m fit.model -s H C O Na Cl --scf-defaults 100 0.1 1e-7 true -o model.json
 ```
 
